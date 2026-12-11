@@ -284,6 +284,18 @@ describe('protocol and navigation', () => {
   });
 });
 
+describe('only lists in scope', () => {
+  it('opens on the lists and hides the visual editor and the publish history', async () => {
+    window.location.hash = '#visual';
+    serverSchema = { ...schema, collections: schema.collections.filter((c) => c.key !== 'home') } as unknown as typeof schema;
+    await render({ collection: 'products' });
+    expect($$('.mc-tab').map((b) => b.textContent)).toEqual(['All content']);
+    expect($('.mc-tab')?.getAttribute('aria-selected')).toBe('true');
+    expect($$('.mc-nav-item').map((b) => b.textContent)).toEqual(['Categories', 'Products']);
+    expect(title()).toBe('Products');
+  });
+});
+
 describe('list view', () => {
   it('shows the configured columns, thumbnails, status pills, a count and server pages', async () => {
     await openProducts();

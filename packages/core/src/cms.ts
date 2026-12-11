@@ -334,6 +334,12 @@ export function createCms(options: CmsOptions) {
     return access.collections == null || access.collections.includes(c.key);
   }
 
+  /** Bulk delete is offered and, when it names roles, the caller holds one of them. */
+  function bulkDeleteAllowed(bulk: NormalizedBulkConfig | null): boolean {
+    if (!bulk?.delete) return false;
+    return !bulk.deleteRoles || bulk.deleteRoles.some((r) => roles.has(r));
+  }
+
   function roleAllows(c: CollectionDef, op: keyof CollectionRoles): boolean {
     if (!isRecordCollection(c)) return true;
     const allowed = c.roles?.[op];
@@ -428,7 +434,7 @@ export function createCms(options: CmsOptions) {
       history: typeof records?.history === 'function' && (records.hasHistory?.(c) ?? true),
       permissions: c.rowRights === true && typeof records?.permissions === 'function',
       bulkUpdate: write && Boolean(bulk && (bulk.status || bulk.fields.length > 0)),
-      bulkDelete: del && Boolean(bulk?.delete),
+      bulkDelete: del && bulkDeleteAllowed(bulk),
       media: media != null,
     };
   }
@@ -1500,7 +1506,11 @@ export function createCms(options: CmsOptions) {
     if (!roleAllows(c, 'delete')) {
       throw new CmsError('forbidden', `your role may not delete entries of "${c.key}"`, { reason: 'role' });
     }
-    if (!recordBulkConfig(c)?.delete) throw new CmsError('unsupported', `"${c.key}" does not allow deleting in bulk`);
+    const bulk = recordBulkConfig(c);
+    if (!bulk?.delete) throw new CmsError('unsupported', `"${c.key}" does not allow deleting in bulk`);
+    if (!bulkDeleteAllowed(bulk)) {
+      throw new CmsError('forbidden', `your role may not delete entries of "${c.key}" in bulk`, { reason: 'role' });
+    }
     const items = bulkItems(input.items);
     return runBulk(c, 'deleteEntries', items, async (item, w, batch) => {
       await removeWithPhotos(c, store, item.id, item.baseRevision, w, batch);

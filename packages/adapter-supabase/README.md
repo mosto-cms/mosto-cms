@@ -12,7 +12,10 @@ exactly as in the rest of your app.
 > `0.1.0-alpha.5` (zero-row updates and deletes, revisions on `timestamptz`, quoting in `or()`
 > and `in.()`, keyset pages with nulls, the service-key guard). Photos (`gallery` mappings) were
 > checked the same way on a real project's child table and Storage bucket (upload, compensation,
-> reorder, descriptions, file-first deletes, a second user refused). `test/integration.test.ts` runs
+> reorder, descriptions, file-first deletes, a second user refused). Row rights (`rpc` + `rule`),
+> bulk changes and the `history` option were checked on a real project before `0.1.0-alpha.6`
+> (an adapted `docs/sql/record-history.sql`: insert-only policies, the `jsonb` scope filter, keyset
+> pages on `timestamptz`, a second user refused). `test/integration.test.ts` runs
 > the full contract against a test project of your own; it is not part of CI.
 
 ```ts

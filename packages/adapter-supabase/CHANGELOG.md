@@ -1,6 +1,6 @@
 # @mosto-cms/adapter-supabase
 
-## Unreleased
+## 0.1.0-alpha.6
 
 ### Patch Changes
 

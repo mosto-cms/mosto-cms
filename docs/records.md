@@ -575,6 +575,11 @@ the collection rights (logged): rights are a hint, never the gate.
 }
 ```
 
+`"delete"` may also be a list of host roles, e.g. `"delete": ["manager"]` with
+`"roles": { "delete": ["manager", "agent"] }`: agents delete one entry at a time (their own,
+as the store allows), only managers delete a selection. Others get `forbidden` (reason `role`)
+and `capabilities.bulkDelete: false`, so the admin shows no bulk Delete for them.
+
 ```ts
 await cms.updateEntries({
   collection: 'products',

@@ -175,7 +175,12 @@
           "additionalProperties": false,
           "properties": {
             "status": { "type": "boolean" },
-            "delete": { "type": "boolean" },
+            "delete": {
+              "oneOf": [
+                { "type": "boolean" },
+                { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+              ]
+            },
             "fields": {
               "type": "array",
               "items": {

@@ -207,8 +207,12 @@ export type RecordBulkConfig = {
    * `values`: only these values may be set in bulk (e.g. `["sold"]`); default: any valid value.
    */
   fields?: Array<{ field: string; values?: StatusValue[]; label?: Label }>;
-  /** Offer delete on a selection. Still needs the `delete` role; AI never deletes. */
-  delete?: boolean;
+  /**
+   * Offer delete on a selection. Still needs the `delete` role; AI never deletes.
+   * `true`: everyone with the `delete` role. A list of host roles: only those
+   * (e.g. `["manager"]` while `roles.delete` also lets agents delete one entry at a time).
+   */
+  delete?: boolean | string[];
 };
 
 /** A link to the entry as it appears on the public site, e.g. `/shop/{slug}`. */
@@ -396,6 +400,8 @@ export type NormalizedBulkConfig = {
   status: boolean;
   fields: Array<{ field: string; values?: StatusValue[]; label?: Label }>;
   delete: boolean;
+  /** Host roles that may delete in bulk; absent = everyone with the `delete` role. */
+  deleteRoles?: string[];
   maxItems: number;
 };
 
@@ -405,7 +411,8 @@ export function recordBulkConfig(c: RecordCollectionDef): NormalizedBulkConfig |
   const out: NormalizedBulkConfig = {
     status: Boolean(b.status && c.status),
     fields: (b.fields ?? []).map((f) => ({ ...f, ...(f.values ? { values: [...f.values] } : {}) })),
-    delete: b.delete === true,
+    delete: b.delete === true || (Array.isArray(b.delete) && b.delete.length > 0),
+    ...(Array.isArray(b.delete) && b.delete.length > 0 ? { deleteRoles: [...b.delete] } : {}),
     maxItems: MAX_BULK_ITEMS,
   };
   return out.status || out.fields.length > 0 || out.delete ? out : null;
@@ -869,7 +876,9 @@ function validateRecordBlocks(
         if (!isPlainObject(s)) at(`${w}.bulk.status`, 'needs a status block');
         else if (fields.get(s.field as string)?.readOnly === true) at(`${w}.bulk.status`, 'the status field is read-only');
       }
-      if (b.delete !== undefined && typeof b.delete !== 'boolean') at(`${w}.bulk.delete`, 'must be a boolean');
+      if (b.delete !== undefined && typeof b.delete !== 'boolean' && !(Array.isArray(b.delete) && b.delete.length > 0 && b.delete.every((r: unknown) => typeof r === 'string' && r.length > 0))) {
+        at(`${w}.bulk.delete`, 'must be a boolean or a list of roles');
+      }
       if (b.fields !== undefined) {
         if (!Array.isArray(b.fields)) at(`${w}.bulk.fields`, 'must be an array');
         else {
