@@ -12,3 +12,4 @@ export * from './protocol.js';
 export * from './memory.js';
 export * from './records.js';
 export * from './record-memory.js';
+export * from './record-media.js';

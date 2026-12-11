@@ -33,7 +33,29 @@ export type FakeColumn = { type: FakeColumnType; notNull?: boolean; unique?: boo
 export type FakeRow = Record<string, unknown>;
 /** The JWT claims of the caller (`role`, `sub`, anything else your policies read). */
 export type FakeAuth = { role: 'anon' | 'authenticated' | 'service_role'; sub?: string; [claim: string]: unknown };
-export type FakePolicy = (row: FakeRow, auth: FakeAuth) => boolean;
+/** A row-level security policy. `db` reads other tables (e.g. the parent row of a photo). */
+export type FakePolicy = (row: FakeRow, auth: FakeAuth, db: FakeDb) => boolean;
+/** Read access to every table and bucket, for policies. */
+export type FakeDb = { rows(table: string): FakeRow[]; objects(bucket: string): string[] };
+/** A storage policy on an object path (like `storage.objects` policies on `name`). */
+export type FakeStoragePolicy = (path: string, auth: FakeAuth, db: FakeDb) => boolean;
+/**
+ * A Storage bucket. Policies as on `storage.objects`: an upload the insert
+ * policy refuses is an error (`statusCode` "403", row-level security); a
+ * remove skips what the delete policy refuses (and what select hides) and
+ * lists only what it deleted, with NO error; list shows what select allows.
+ */
+export type FakeBucketDef = {
+  public?: boolean;
+  policies?: { select?: FakeStoragePolicy; insert?: FakeStoragePolicy; delete?: FakeStoragePolicy };
+  /** Max file size in bytes (`413`). */
+  maxBytes?: number;
+  /** Allowed content types (`415`). */
+  mimeTypes?: string[];
+  /** Initial objects: path → content type. */
+  objects?: Record<string, string>;
+};
+export type FakeStorageError = { name: string; message: string; status: number; statusCode: string };
 /** Row-level security. A missing policy denies (as in Postgres). */
 export type FakePolicies = { select?: FakePolicy; insert?: FakePolicy; update?: FakePolicy; updateCheck?: FakePolicy; delete?: FakePolicy };
 export type FakeTableDef = {
@@ -52,7 +74,7 @@ export type FakeRequest = { table: string; method: 'GET' | 'POST' | 'PATCH' | 'D
  * A database function callable with `rpc(name, args)` (PostgREST `POST /rpc/<name>`),
  * run as the caller: it sees the caller's claims and every row (like `security definer`).
  */
-export type FakeFunction = (args: Record<string, unknown>, auth: FakeAuth, db: { rows(table: string): FakeRow[] }) => unknown;
+export type FakeFunction = (args: Record<string, unknown>, auth: FakeAuth, db: FakeDb) => unknown;
 
 class Fail extends Error {
   constructor(
@@ -347,6 +369,12 @@ class Parser {
 export type FakeSupabase = {
   /** A client signed in as `auth` (the host's "user's own client"). */
   client(auth: FakeAuth, opts?: { key?: string; headers?: Record<string, string> }): FakeClient;
+  /** Paths of a bucket's objects (every object, whatever the policies), sorted. */
+  objects(bucket: string): string[];
+  /** The next Storage call (upload, remove, list) fails with this error. */
+  failNextStorage(error: Partial<FakeStorageError> & { message: string }): void;
+  /** The next table request whose method is `method` fails (e.g. the INSERT of a photo row). */
+  failNextWrite(method: 'POST' | 'PATCH' | 'DELETE', error: Partial<FakeError> & { code: string }, status?: number, skip?: number): void;
   /** A copy of the rows of a table (every row, whatever the policies). */
   rows(table: string): FakeRow[];
   /** Every request, in order, as PostgREST would receive it. */
@@ -362,6 +390,15 @@ export type FakeClient = {
   readonly headers: Record<string, string>;
   from(table: string): FakeQuery;
   rpc(fn: string, args?: Record<string, unknown>): { then: Then };
+  readonly storage: { from(bucket: string): FakeBucket };
+};
+
+type StorageAnswer = Promise<{ data: unknown; error: FakeStorageError | null }>;
+export type FakeBucket = {
+  upload(path: string, body: Uint8Array | ArrayBuffer | string, options?: { contentType?: string; upsert?: boolean; cacheControl?: string }): StorageAnswer;
+  remove(paths: string[]): StorageAnswer;
+  list(path?: string, options?: { limit?: number; offset?: number }): StorageAnswer;
+  getPublicUrl(path: string): { data: { publicUrl: string } };
 };
 
 export type FakeQuery = {
@@ -395,8 +432,18 @@ export type FakeFilter = {
   maybeSingle(): { then: Then };
 };
 
-export function createFakeSupabase(options: { tables: Record<string, FakeTableDef>; functions?: Record<string, FakeFunction>; start?: string }): FakeSupabase {
+export function createFakeSupabase(options: { tables: Record<string, FakeTableDef>; functions?: Record<string, FakeFunction>; buckets?: Record<string, FakeBucketDef>; start?: string }): FakeSupabase {
   const tables = new Map<string, { def: FakeTableDef; rows: FakeRow[] }>();
+  const buckets = new Map<string, { def: FakeBucketDef; objects: Map<string, { contentType: string; size: number }> }>();
+  for (const [name, def] of Object.entries(options.buckets ?? {})) {
+    buckets.set(name, { def, objects: new Map(Object.entries(def.objects ?? {}).map(([p, t]) => [p, { contentType: t, size: 1 }])) });
+  }
+  const db: FakeDb = {
+    rows: (table) => structuredClone(tables.get(table)?.rows ?? []),
+    objects: (bucket) => [...(buckets.get(bucket)?.objects.keys() ?? [])].sort(),
+  };
+  let nextStorageFailure: FakeStorageError | null = null;
+  let nextWriteFailure: { method: string; error: FakeError; status: number; skip: number } | null = null;
   let clock = Date.parse(options.start ?? '2026-01-01T00:00:00Z') * 1000; // microseconds
   let serial = 0;
   const requests: FakeRequest[] = [];
@@ -461,6 +508,11 @@ export function createFakeSupabase(options: { tables: Record<string, FakeTableDe
     requests.push(structuredClone(req));
     const failure = takeFailure();
     if (failure) return failure;
+    if (nextWriteFailure && nextWriteFailure.method === req.method && nextWriteFailure.skip-- <= 0) {
+      const f = nextWriteFailure;
+      nextWriteFailure = null;
+      return { data: null, error: f.error, count: null, status: f.status, statusText: 'Error' };
+    }
     const t = tables.get(req.table);
     if (!t) throw new Fail('PGRST205', `Could not find the table 'public.${req.table}' in the schema cache`, 404);
     const { def } = t;
@@ -485,7 +537,7 @@ export function createFakeSupabase(options: { tables: Record<string, FakeTableDe
       } else preds.push(parser.simple(key, value));
     }
     const rls = auth.role !== 'service_role' && def.rls ? def.rls : null;
-    const can = (policy: keyof FakePolicies, row: FakeRow) => !rls || Boolean(rls[policy]?.(structuredClone(row), auth));
+    const can = (policy: keyof FakePolicies, row: FakeRow) => !rls || Boolean(rls[policy]?.(structuredClone(row), auth, db));
     const visible = (row: FakeRow) => can('select', row);
     const matches = (row: FakeRow) => preds.every((p) => p(row));
     const project = (row: FakeRow): FakeRow => {
@@ -540,7 +592,7 @@ export function createFakeSupabase(options: { tables: Record<string, FakeTableDe
         return next;
       });
       for (const n of updated) {
-        if (rls && !(rls.updateCheck ?? rls.update)?.(structuredClone(n), auth)) {
+        if (rls && !(rls.updateCheck ?? rls.update)?.(structuredClone(n), auth, db)) {
           throw new Fail('42501', `new row violates row-level security policy for table "${req.table}"`, 403);
         }
         if (opts.select !== null && !visible(n)) throw new Fail('42501', `new row violates row-level security policy for table "${req.table}"`, 403);
@@ -650,12 +702,94 @@ export function createFakeSupabase(options: { tables: Record<string, FakeTableDe
     for (const r of def.rows ?? []) t.rows.push(newRow(name, def, r));
   }
 
+  const storageFail = (status: number, statusCode: string, message: string): { data: null; error: FakeStorageError } => ({
+    data: null,
+    error: { name: 'StorageApiError', message, status, statusCode },
+  });
+
+  function bucketApi(auth: FakeAuth, name: string): FakeBucket {
+    const get = () => buckets.get(name);
+    const may = (policy: 'select' | 'insert' | 'delete', path: string) => {
+      const b = get();
+      if (!b || auth.role === 'service_role') return Boolean(b);
+      return Boolean(b.def.policies?.[policy]?.(path, auth, db));
+    };
+    const takeStorageFailure = () => {
+      if (!nextStorageFailure) return null;
+      const f = nextStorageFailure;
+      nextStorageFailure = null;
+      return { data: null, error: f };
+    };
+    return {
+      async upload(path, body, o = {}) {
+        requests.push({ table: `storage:${name}`, method: 'POST', params: [['path', path]] });
+        const failed = takeStorageFailure();
+        if (failed) return failed;
+        const b = get();
+        if (!b) return storageFail(400, '404', 'Bucket not found');
+        const size = typeof body === 'string' ? body.length : body.byteLength;
+        const type = o.contentType ?? 'application/octet-stream';
+        if (b.def.maxBytes !== undefined && size > b.def.maxBytes) return storageFail(400, '413', 'The object exceeded the maximum allowed size');
+        if (b.def.mimeTypes && !b.def.mimeTypes.includes(type)) return storageFail(400, '415', `mime type ${type} is not supported`);
+        if (!may('insert', path)) return storageFail(400, '403', 'new row violates row-level security policy');
+        if (b.objects.has(path) && !o.upsert) return storageFail(400, '409', 'The resource already exists');
+        b.objects.set(path, { contentType: type, size });
+        return { data: { path, id: `obj-${++serial}`, fullPath: `${name}/${path}` }, error: null };
+      },
+      async remove(paths) {
+        requests.push({ table: `storage:${name}`, method: 'DELETE', params: paths.map((p) => ['path', p]) });
+        const failed = takeStorageFailure();
+        if (failed) return failed;
+        const b = get();
+        if (!b) return storageFail(400, '404', 'Bucket not found');
+        const deleted: Array<{ name: string; bucket_id: string }> = [];
+        for (const p of paths) {
+          // Like storage.objects: a delete sees only rows select allows, and removes only what delete allows.
+          if (b.objects.has(p) && may('select', p) && may('delete', p)) {
+            b.objects.delete(p);
+            deleted.push({ name: p, bucket_id: name });
+          }
+        }
+        return { data: deleted, error: null };
+      },
+      async list(path = '', o = {}) {
+        requests.push({ table: `storage:${name}`, method: 'GET', params: [['prefix', path]] });
+        const failed = takeStorageFailure();
+        if (failed) return failed;
+        const b = get();
+        if (!b) return storageFail(400, '404', 'Bucket not found');
+        const prefix = path ? `${path.replace(/\/$/, '')}/` : '';
+        const names = new Map<string, boolean>();
+        for (const p of [...b.objects.keys()].sort()) {
+          if (!p.startsWith(prefix) || !may('select', p)) continue;
+          const rest = p.slice(prefix.length);
+          const slash = rest.indexOf('/');
+          names.set(slash >= 0 ? rest.slice(0, slash) : rest, slash < 0);
+        }
+        const all = [...names.entries()].map(([n, isFile]) => ({ name: n, id: isFile ? `obj-${n}` : null }));
+        const offset = o.offset ?? 0;
+        return { data: all.slice(offset, offset + (o.limit ?? 100)), error: null };
+      },
+      getPublicUrl(path) {
+        return { data: { publicUrl: `https://fake.supabase.test/storage/v1/object/public/${name}/${path}` } };
+      },
+    };
+  }
+
   return {
     requests,
+    objects: (bucket) => db.objects(bucket),
+    failNextStorage(error) {
+      nextStorageFailure = { name: error.name ?? 'StorageApiError', message: error.message, status: error.status ?? 400, statusCode: error.statusCode ?? '500' };
+    },
+    failNextWrite(method, error, status = 400, skip = 0) {
+      nextWriteFailure = { method, error: { message: error.message ?? 'failure', code: error.code, details: error.details ?? null, hint: error.hint ?? null }, status, skip };
+    },
     client(auth, opts = {}) {
       return {
         supabaseKey: opts.key ?? 'fake-anon-key',
         headers: { ...(opts.headers ?? {}) },
+        storage: { from: (bucket: string) => bucketApi(auth, bucket) },
         from(table) {
           const req = (method: FakeRequest['method'], body?: FakeRow): FakeRequest => ({ table, method, params: [], ...(body ? { body: structuredClone(body) } : {}) });
           return {
@@ -678,7 +812,7 @@ export function createFakeSupabase(options: { tables: Record<string, FakeTableDe
               if (!f) {
                 return { data: null, error: { code: 'PGRST202', message: `Could not find the function public.${fn} in the schema cache`, details: null, hint: null }, count: null, status: 404, statusText: 'Not Found' };
               }
-              const data = f(structuredClone(args), auth, { rows: (t) => structuredClone(tables.get(t)?.rows ?? []) });
+              const data = f(structuredClone(args), auth, db);
               return { data: data === undefined ? null : structuredClone(data), error: null, count: null, status: 200, statusText: 'OK' };
             });
           return { then: (onfulfilled, onrejected) => run().then(onfulfilled, onrejected) };

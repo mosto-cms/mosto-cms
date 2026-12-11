@@ -71,6 +71,7 @@
         { "path": "category", "kind": "relation", "label": { "en": "Category", "it": "Categoria" }, "target": "categories" },
         { "path": "launchedOn", "kind": "date", "label": { "en": "On sale since", "it": "In vendita dal" } },
         { "path": "cover", "kind": "image", "label": { "en": "Photo", "it": "Foto" } },
+        { "path": "photos", "kind": "gallery", "label": { "en": "Gallery", "it": "Galleria" }, "description": { "en": "Product photos. The first one is the cover.", "it": "Foto del prodotto. La prima è la copertina." }, "maxItems": 8, "maxBytes": 3000000, "altMaxLength": 120 },
         { "path": "updatedAt", "kind": "date", "time": true, "label": { "en": "Last change", "it": "Ultima modifica" }, "readOnly": true }
       ],
       "list": {

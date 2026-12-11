@@ -220,7 +220,8 @@
             "boolean",
             "select",
             "date",
-            "relation"
+            "relation",
+            "gallery"
           ]
         },
         "label": { "$ref": "#/$defs/label" },
@@ -253,7 +254,10 @@
         },
         "time": { "type": "boolean" },
         "target": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$" },
-        "readOnly": { "type": "boolean" }
+        "readOnly": { "type": "boolean" },
+        "maxBytes": { "type": "integer", "minimum": 1, "maximum": 26214400 },
+        "altRequired": { "type": "boolean" },
+        "altMaxLength": { "type": "integer", "minimum": 1, "maximum": 2000 }
       },
       "allOf": [
         {

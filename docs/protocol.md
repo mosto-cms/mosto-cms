@@ -273,6 +273,7 @@ Responses always use this envelope:
 | `unsupported` | 422 | Unsupported media type, or an operation the storage cannot do (history on a plain file system). |
 | `invalid_schema` | 500 | The site's schema file is invalid; `details.issues` lists every problem. |
 | `internal` | 500 | Anything else, including the storage refusing the site's own credentials. |
+| `partial_failure` | 500 | v2 photo operations only: a step stopped half-way (e.g. a photo's file was deleted but its row was not). `details` says what was `done` and what `failed`. Never a success: reload and retry. |
 
 Clients MUST branch on `code`, never on `message`.
 
@@ -534,9 +535,14 @@ empty value: no link). Clients show it as a "view on the site" link.
 | `entryHistory` | `{ collection, id, limit? }` | `{ entries: [{ revision?, date, op, actor, changes? }] }`, newest first (`unsupported` without store history) |
 | `updateEntries` | `{ collection, items: [{ id, baseRevision? }], values }` (1-50 items) | `BulkResult` |
 | `deleteEntries` | `{ collection, items: [{ id, baseRevision? }] }` (1-50 items) | `BulkResult` |
+| `uploadRecordMedia` | `{ collection, id, field, contentType, dataBase64, alt?, baseRevision? }` | `{ id, field, item: MediaItem, items: MediaItem[] \| null }` |
+| `reorderRecordMedia` | `{ collection, id, field, order: string[], baseRevision? }` | `{ id, field, items }` (`order` = every photo id, first = cover) |
+| `updateRecordMedia` | `{ collection, id, field, mediaId, alt: string \| null, baseRevision? }` | `{ id, field, item, items }` |
+| `removeRecordMedia` | `{ collection, id, field, mediaId, baseRevision? }` | `{ id, field, removed, items }` (never by AI) |
 
 ```ts
-type RecordValue = string | number | boolean | string[] | null;
+type MediaItem = { id: string; url: string; alt: string | null; position: number }; // position 0 = the cover
+type RecordValue = string | number | boolean | string[] | MediaItem[] | null;      // MediaItem[]: a gallery (read-only in values)
 type Values = Record<string, RecordValue>;            // flat, keyed by field path: { "title": "…", "price": 10 }
 type RecordEntry = {
   id: string; values: Values; revision: string;
@@ -561,7 +567,7 @@ type BulkResult = {
 
 `describe` (v2) gives each collection its `storage` and, for record collections, the caller's
 `capabilities` (`query`, `create`, `update`, `delete`, `history`, `permissions`, `bulkUpdate`,
-`bulkDelete`);
+`bulkDelete`, `media`);
 `capabilities.records`; `access.roles`; the v2 operation names. `listEditableFields` (v2) gives
 file collections `storage: "file"` and record collections
 `{ key, storage: "records", type: "list", label, description?, idField?, titleField?, fields, list, status?, bulk?, preview?, capabilities }`
@@ -569,6 +575,24 @@ with every `list` default applied.
 
 File operations (`listEntries`, `getField`, `previewChange`, `publish`, `revert`) on a record
 collection, and record operations on a file collection, are `unsupported`.
+
+**Photos (`gallery` fields).** A gallery's value is `MediaItem[]`, ordered, position 0 is the
+cover. `getEntry` returns the whole gallery; `queryEntries` returns at most the cover, and only
+for galleries listed in `list.columns`. A gallery is never written through `createEntry` /
+`updateEntry` (`field_not_editable`, `details.reason: "media_field"`): each photo action is its
+own operation, saved at once. Before the store is called the core checks: a writable gallery
+(not `readOnly`, not `ai.locked` for AI), the record exists for the caller (`not_found`), an
+optional `baseRevision` of the record (`conflict`), the declared `contentType` against the
+gallery's `accept` AND against the file's first bytes (`unsupported`), the size against
+`maxBytes` (`too_large`), the count against `maxItems` and the description against
+`altRequired` / `altMaxLength` (`validation_failed`, paths `<field>` and `<field>.alt`).
+`reorderRecordMedia` needs every photo id exactly once; a stale or foreign list is `conflict`
+(`details: { reason: "media_changed", current }`). An AI caller may upload, reorder and describe
+(naming who it acts for) but never remove (`forbidden`, `ai_cannot_delete`). `deleteEntry` (and
+each entry of `deleteEntries`) of a record with photos deletes the photos' files first; if the record is then refused, the answer is
+`partial_failure` (photos gone, record kept). The file travels as base64 inside the JSON
+request: keep files well under the host's request body limit (4.5 MB on Vercel, so a file of at
+most about 3.3 MB; the default `maxBytes` is 3,000,000).
 
 ### 7.4 Rules
 

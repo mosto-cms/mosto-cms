@@ -8,6 +8,11 @@
   bulk bar with the schema's actions (online/offline, set a field, delete), a confirmation with
   the count, a per-row report with reasons and "retry the ones that failed"; locked read-only
   rows and forms from the row rights; a "view on the site" link (`preview`).
+- A photo grid for `gallery` fields in the record form: multi-upload (button and drag and
+  drop) with in-browser compression (2000 px, WebP/JPEG at 0.82), per-file progress and errors,
+  reorder by drag and drop and by buttons, Cover badge, descriptions with a counter, delete
+  with confirmation, optimistic changes rolled back on refusal; a `gallery` list column shows
+  the cover. See docs/admin-records.md.
 
 ## 0.1.0-alpha.5
 

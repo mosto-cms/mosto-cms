@@ -257,7 +257,43 @@ export async function dispatch(cms: Cms, req: ProtocolRequest): Promise<unknown>
         ...(typeof i.limit === 'number' ? { limit: i.limit } : {}),
       });
     }
+    case 'uploadRecordMedia': {
+      const baseRevision = optStr(i.baseRevision, 'input.baseRevision');
+      if (i.alt !== undefined && i.alt !== null && typeof i.alt !== 'string') throw new CmsError('bad_request', 'input.alt must be a string or null');
+      return cms.uploadRecordMedia({
+        ...mediaTarget(i),
+        contentType: str(i.contentType, 'input.contentType'),
+        dataBase64: str(i.dataBase64, 'input.dataBase64'),
+        ...(i.alt !== undefined ? { alt: i.alt as string | null } : {}),
+        ...(baseRevision !== undefined ? { baseRevision } : {}),
+      });
+    }
+    case 'reorderRecordMedia': {
+      const baseRevision = optStr(i.baseRevision, 'input.baseRevision');
+      if (!Array.isArray(i.order) || !i.order.every((x) => typeof x === 'string')) {
+        throw new CmsError('bad_request', 'input.order must be an array of photo ids');
+      }
+      return cms.reorderRecordMedia({ ...mediaTarget(i), order: i.order as string[], ...(baseRevision !== undefined ? { baseRevision } : {}) });
+    }
+    case 'updateRecordMedia': {
+      const baseRevision = optStr(i.baseRevision, 'input.baseRevision');
+      if (!('alt' in i) || (i.alt !== null && typeof i.alt !== 'string')) throw new CmsError('bad_request', 'input.alt must be a string or null');
+      return cms.updateRecordMedia({
+        ...mediaTarget(i),
+        mediaId: str(i.mediaId, 'input.mediaId'),
+        alt: i.alt as string | null,
+        ...(baseRevision !== undefined ? { baseRevision } : {}),
+      });
+    }
+    case 'removeRecordMedia': {
+      const baseRevision = optStr(i.baseRevision, 'input.baseRevision');
+      return cms.removeRecordMedia({ ...mediaTarget(i), mediaId: str(i.mediaId, 'input.mediaId'), ...(baseRevision !== undefined ? { baseRevision } : {}) });
+    }
   }
+}
+
+function mediaTarget(i: Record<string, unknown>): { collection: string; id: string; field: string } {
+  return { collection: str(i.collection, 'input.collection'), id: str(i.id, 'input.id'), field: str(i.field, 'input.field') };
 }
 
 /**

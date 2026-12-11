@@ -67,6 +67,34 @@ export interface PostgrestClientLike {
   from(relation: string): PostgrestQueryLike;
   /** A database function exposed by PostgREST (only for a `rights` probe). */
   rpc?(fn: string, args?: Record<string, unknown>): { then: Then };
+  /** Supabase Storage, for `gallery` mappings (photos). */
+  storage?: StorageClientLike;
+}
+
+/** A Storage error as supabase-js reports it (`StorageApiError`, `StorageUnknownError`). */
+export type StorageErrorLike = {
+  message: string;
+  name?: string;
+  /** HTTP status of the Storage API answer. */
+  status?: number;
+  /** Storage's own code, as a string (`"403"` for a row-level security refusal, `"409"`, `"413"`…). */
+  statusCode?: string;
+};
+
+export type StorageResponseLike = { data: unknown; error: StorageErrorLike | null };
+
+/** One bucket, as the adapter calls it (`client.storage.from(bucket)`). */
+export interface StorageBucketLike {
+  upload(path: string, body: Uint8Array, options?: { contentType?: string; upsert?: boolean; cacheControl?: string }): PromiseLike<StorageResponseLike>;
+  /** Deletes what the caller may delete; `data` lists the objects actually deleted. */
+  remove(paths: string[]): PromiseLike<StorageResponseLike>;
+  /** Objects of a folder the caller may see (`name` relative to the folder; folders have `id: null`). */
+  list(path?: string, options?: { limit?: number; offset?: number }): PromiseLike<StorageResponseLike>;
+  getPublicUrl(path: string): { data: { publicUrl: string } };
+}
+
+export interface StorageClientLike {
+  from(bucket: string): StorageBucketLike;
 }
 
 /* ------------------------- what the host passes ------------------------- */
@@ -89,4 +117,6 @@ export interface SupabaseLike {
   };
   /** Only needed by a `rights` probe (`{ rpc }`). */
   rpc?(fn: never, args?: never): unknown;
+  /** Needed for `gallery` mappings only (checked at run time). */
+  storage?: { from(bucket: string): unknown };
 }

@@ -10,6 +10,12 @@
   capabilities `bulkUpdate` / `bulkDelete`; `RecordAdapter.permissions(c, ids, ctx, entries)`;
   the memory adapter checks the updated row too; contract cases for rights and bulk.
   See docs/records.md section 7.
+- Record photos: the `gallery` kind (record collections only), the `mosto-cms/2` operations
+  `uploadRecordMedia`, `reorderRecordMedia`, `updateRecordMedia`, `removeRecordMedia`, checks
+  before the store (type from the file's bytes, size, count, description), AI never removes
+  photos, `deleteEntry` removes photo files first, the error code `partial_failure`, the
+  concrete `MediaAdapter` (as `RecordAdapter.media`; the earlier interface sketch is replaced),
+  the memory adapter's `media` option and `runMediaAdapterContract`. See docs/records.md §5.
 
 ## 0.1.0-alpha.5
 

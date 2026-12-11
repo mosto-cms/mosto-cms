@@ -20,7 +20,7 @@ Everything comes from the schema: no code in the admin knows your collections.
 | Schema | What the editor sees |
 |---|---|
 | `label` | The page title and the entry in the menu. |
-| `list.columns` | The table columns, in order. An `image` column shows a small thumbnail; `select` shows the option label; `boolean` shows Yes/No; `relation` shows the title of the linked entry; dates and numbers are formatted for the editor's language. |
+| `list.columns` | The table columns, in order. An `image` column shows a small thumbnail, a `gallery` column the thumbnail of its first photo (the cover); `select` shows the option label; `boolean` shows Yes/No; `relation` shows the title of the linked entry; dates and numbers are formatted for the editor's language. |
 | `status` | The status column is an **online/offline switch** on each row (a pill). One click writes only the status field (`updateEntry` with that field and the row's `revision`). Rows the editor may not change (`can.update: false`) show a plain pill. When `status.field` is not in `columns`, the column is added at the end. |
 | `list.search` | A search box (none when the list is empty). It searches after a short pause while typing, one request per pause. |
 | `list.filters` | One control per declared filter: chips for `select` and `boolean` (`eq`: one choice, `in`: several), a choice of entries for a `relation`, two boxes (from, to) for `range` on numbers and dates, one box for `gte`/`lte`, a text box otherwise. |
@@ -81,7 +81,8 @@ One input per field, in schema order:
 | `date` | A date picker; with `time`, a date-and-time picker (sent as RFC 3339, UTC). |
 | `relation` | A picker: the current entry's title, **Choose**/**Change**, and a search box over `queryEntries` of the target collection (arrow keys and Enter work). The entry's id is stored. **Clear** for optional fields. |
 | `list` | Items with add, remove and reorder. |
-| `image`, `imageList`, `video` | **Shown, not edited yet**: the photo(s) and the address as read-only text, with a note. Uploads for record collections need a `MediaAdapter`, which has no implementation yet ([`records.md`](records.md), section 5); the admin does not store record media anywhere else in the meantime. |
+| `gallery` | The **photo grid** (below): photos saved one action at a time, independent of **Save**. |
+| `image`, `imageList`, `video` | **Shown, not edited**: the photo(s) and the address as read-only text, with a note. For photos of a record use a `gallery` field (stored through the record adapter's `media`). |
 
 `readOnly` fields are shown disabled and never sent. Required fields carry a `*` (and
 "required" for screen readers). A localized field (`en.name`) shows its language.
@@ -106,6 +107,39 @@ What the editor sees when the server says no (never "saved"):
 may not change it, the form shows a lock and "You can see this item but not change it: it
 belongs to someone else, or your role does not allow changes.", every input disabled, no
 Save and no Delete (only **Back to the list**).
+
+### The photo grid (`gallery` fields)
+
+Photos are child rows plus files, so **each photo action is saved at once**, on its own; the
+form's **Save** keeps saving the other fields. The grid says so in one line above the photos
+("Photos are saved at once, one action at a time. The other fields are saved with “Save”.").
+A new item shows "Create the item first, then add its photos."
+
+- **Add photos** (a button, or drop files on the dashed zone): several files at a time, sent one
+  after the other. Each file is first **made smaller in the browser**: longest side at most
+  2000 px, re-encoded as WebP (or JPEG when the gallery does not accept WebP) at quality 0.82,
+  then at lower quality and size until it is under 2.5 MB (and the gallery's `maxBytes`). A
+  file already under 1 MB, within 2000 px and accepted (AVIF and PNG included) is sent as it is.
+  Why: the file travels as base64 inside the JSON request, and serverless functions on Vercel
+  refuse request bodies over 4.5 MB. Each file shows its stage ("Making it smaller…",
+  "Uploading… 840 KB", "Uploaded (840 KB)" with the final size) or why it failed ("Not
+  uploaded: too large even after making it smaller", "This file type is not accepted here",
+  "This item already has 8 photos"…).
+- **Order**: drag a photo onto another place, or use **←** / **→** ("Move photo 2 earlier"),
+  which work with the keyboard and on touch screens; focus stays on the moved photo. The first
+  photo carries a **Cover** badge.
+- **Description** (alt text) under each photo, with a character counter (`altMaxLength`);
+  **Save description** or Enter saves it, Escape puts the old one back.
+- **Delete** (✕) asks first ("Delete this photo? The photo is removed from the item and from
+  the storage."), then deletes it.
+- Every change shows at once and is **rolled back** when the server refuses it ("You are not
+  allowed to change these photos. Nothing changed."; a stale gallery is reloaded: "The photos
+  changed meanwhile…"). A half-done delete (`partial_failure`) is never shown as deleted: "The
+  photo file was deleted, but the photo is still listed. Reload, then delete it again", with
+  **Reload photos**.
+- Read-only when the caller may not change the record (no buttons). On a 390 px phone the grid
+  has two columns and every button is a 40 px touch target. Actions are announced to screen
+  readers (`role="status"`).
 
 **Delete** (when `capabilities.delete` and the row allows it) asks first in a dialog
 ("Delete “Blue lamp”? It is removed for good."), then sends `deleteEntry` with the revision.

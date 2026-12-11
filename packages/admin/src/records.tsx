@@ -15,6 +15,7 @@ import { AdminError } from './client.js';
 import { useStore, useUi } from './context.js';
 import type { Confirm } from './dialog.js';
 import { ListControl } from './field-editor.js';
+import { GalleryField } from './gallery.js';
 import { labelFor, splitLocale } from './model.js';
 import {
   buildFilters,
@@ -24,12 +25,14 @@ import {
   createValues,
   initialInputs,
   isPublished,
+  isThumbKind,
   isWritable,
   issuesByField,
   issueText,
   nextSort,
   optionLabel,
   sortParam,
+  thumbOf,
   toggledStatus,
   type FilterInput,
   type FormInput,
@@ -255,7 +258,7 @@ function RecordList({ info, nonce, onOpen, onNew, onExit }: { info: RecordCollec
   const statusField = status ? byPath.get(status.field) : undefined;
   const columns = info.list.columns.filter((p) => byPath.has(p));
   if (status && !columns.includes(status.field)) columns.push(status.field);
-  const leadImage = byPath.get(columns[0] ?? '')?.kind === 'image';
+  const leadImage = isThumbKind(byPath.get(columns[0] ?? '')?.kind);
 
   const sortable = new Set(info.list.sort.fields);
   const shownSort: SortState = sort ?? info.list.sort.default;
@@ -481,7 +484,7 @@ function RecordList({ info, nonce, onOpen, onNew, onExit }: { info: RecordCollec
                   const name = p === status?.field ? fieldLabel(f, lang, locales) || t('records.status') : fieldLabel(f, lang, locales);
                   const sorted = shownSort?.field === p ? shownSort.dir : null;
                   return (
-                    <th key={p} scope="col" data-sticky={ci === 0 ? 1 : ci === 1 && leadImage ? 2 : undefined} aria-sort={sorted === 'asc' ? 'ascending' : sorted === 'desc' ? 'descending' : sortable.has(p) ? 'none' : undefined} className={f?.kind === 'image' ? 'mc-col-image' : undefined}>
+                    <th key={p} scope="col" data-sticky={ci === 0 ? 1 : ci === 1 && leadImage ? 2 : undefined} aria-sort={sorted === 'asc' ? 'ascending' : sorted === 'desc' ? 'descending' : sortable.has(p) ? 'none' : undefined} className={isThumbKind(f?.kind) ? 'mc-col-image' : undefined}>
                       {sortable.has(p) ? (
                         <button type="button" className="mc-sort" aria-label={t('records.sortBy', { field: name })} onClick={() => setSort(nextSort(shownSort, p))}>
                           {name}
@@ -489,7 +492,7 @@ function RecordList({ info, nonce, onOpen, onNew, onExit }: { info: RecordCollec
                             {sorted === 'asc' ? '↑' : sorted === 'desc' ? '↓' : '↕'}
                           </span>
                         </button>
-                      ) : f?.kind === 'image' ? (
+                      ) : isThumbKind(f?.kind) ? (
                         <span className="mc-sr">{name}</span>
                       ) : (
                         name
@@ -525,14 +528,14 @@ function RecordList({ info, nonce, onOpen, onNew, onExit }: { info: RecordCollec
                       let content: ReactNode;
                       if (status && p === status.field && statusField) {
                         content = <StatusPill entry={e} status={status} field={statusField} canUpdate={(e.can?.update ?? info.capabilities.update) && isWritable(statusField)} busy={busyRow === e.id} onToggle={() => void toggleStatus(e)} />;
-                      } else if (f.kind === 'image') {
-                        const src = typeof e.values[p] === 'string' ? (e.values[p] as string) : '';
+                      } else if (isThumbKind(f.kind)) {
+                        const src = thumbOf(f, e.values[p]);
                         content = src ? <img className="mc-cell-thumb" src={src} alt="" loading="lazy" /> : <span className="mc-cell-thumb mc-thumb-empty" aria-hidden="true" />;
                       } else {
                         content = cellText(f, e.values[p], { lang, locales, t, relationTitle: (id) => (f.target ? rec.titles[`${f.target}:${id}`] : undefined) });
                       }
                       return (
-                        <td key={p} data-sticky={sticky} className={f.kind === 'image' ? 'mc-col-image' : f.kind === 'number' ? 'mc-num' : undefined}>
+                        <td key={p} data-sticky={sticky} className={isThumbKind(f.kind) ? 'mc-col-image' : f.kind === 'number' ? 'mc-num' : undefined}>
                           {ci === 0 ? (
                             <button
                               type="button"
@@ -967,9 +970,13 @@ function RecordForm({ info, id, can, onBack, onChanged, onCreated }: { info: Rec
               </span>
             </Notice>
           ) : null}
-          {fields.map((f) => (
-            <RecordField key={f.path} field={f} value={inputs[f.path] ?? null} issue={issues[f.path]} disabled={!canUpdate || Boolean(f.readOnly)} onChange={(v) => set(f.path, v)} />
-          ))}
+          {fields.map((f) =>
+            f.kind === 'gallery' ? (
+              <GalleryField key={f.path} info={info} field={f} recordId={isNew ? null : (entry?.id ?? null)} initial={entry?.values[f.path]} canUpdate={canUpdate && !isNew} onChanged={onChanged} />
+            ) : (
+              <RecordField key={f.path} field={f} value={inputs[f.path] ?? null} issue={issues[f.path]} disabled={!canUpdate || Boolean(f.readOnly)} onChange={(v) => set(f.path, v)} />
+            ),
+          )}
 
           {formError ? (
             <Notice

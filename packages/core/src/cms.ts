@@ -30,6 +30,8 @@ import {
   type BulkItem,
   type BulkItemResult,
   type BulkResult,
+  type MediaAdapter,
+  type MediaItem,
   type Ctx,
   type Principal,
   type QueryInput,
@@ -65,6 +67,7 @@ import {
   type ResolvedField,
 } from './schema.js';
 import { validateValue, type FieldValue } from './values.js';
+import { checkMediaAlt, checkMediaFile, galleryOptions, normalizeMediaItems } from './record-media.js';
 
 export const PROTOCOL_VERSION = 'mosto-cms/1';
 export const PROTOCOL_VERSION_2 = 'mosto-cms/2';
@@ -156,6 +159,8 @@ export type RecordCapabilities = {
   bulkUpdate: boolean;
   /** `deleteEntries`: the schema allows bulk delete and the caller may delete (never AI). */
   bulkDelete: boolean;
+  /** The record adapter stores photos: `gallery` fields can be read and changed (with `update`). */
+  media: boolean;
 };
 
 export type DescribeResult = {
@@ -223,6 +228,10 @@ export const RECORD_OPERATIONS = [
   'entryHistory',
   'updateEntries',
   'deleteEntries',
+  'uploadRecordMedia',
+  'reorderRecordMedia',
+  'updateRecordMedia',
+  'removeRecordMedia',
 ] as const;
 
 export const OPERATIONS = [
@@ -291,6 +300,7 @@ export function createCms(options: CmsOptions) {
   const protocol: ProtocolVersion = options.protocol === PROTOCOL_VERSION_2 ? PROTOCOL_VERSION_2 : PROTOCOL_VERSION;
   const v2 = protocol === PROTOCOL_VERSION_2;
   const records = options.records ?? null;
+  const media: MediaAdapter | null = records?.media ?? null;
   const principal: Principal = {
     ...(options.principal ?? {
       id: options.author?.email ?? 'anonymous',
@@ -409,6 +419,7 @@ export function createCms(options: CmsOptions) {
       permissions: c.rowRights === true && typeof records?.permissions === 'function',
       bulkUpdate: write && Boolean(bulk && (bulk.status || bulk.fields.length > 0)),
       bulkDelete: del && Boolean(bulk?.delete),
+      media: media != null,
     };
   }
 
@@ -892,10 +903,26 @@ export function createCms(options: CmsOptions) {
   async function readBack(c: RecordCollectionDef, store: RecordAdapter, id: string, locale: string): Promise<RecordEntry | null> {
     try {
       const raw = await store.get(c, id, recordCtx());
-      return raw ? cleanEntry(c, raw, locale) : null;
+      return raw ? await withGalleries(c, cleanEntry(c, raw, locale)) : null;
     } catch {
       return null;
     }
+  }
+
+  function galleriesOf(c: RecordCollectionDef): FieldDef[] {
+    return c.fields.filter((f) => f.kind === 'gallery');
+  }
+
+  async function galleryItems(c: RecordCollectionDef, field: FieldDef, id: string): Promise<MediaItem[]> {
+    const m = media as MediaAdapter;
+    return normalizeMediaItems(await m.list(c, field, id, recordCtx()), m.name);
+  }
+
+  /** Every photo of the entry's galleries (only when the record adapter stores photos). */
+  async function withGalleries(c: RecordCollectionDef, entry: RecordEntry): Promise<RecordEntry> {
+    if (!media) return entry;
+    for (const f of galleriesOf(c)) entry.values[f.path] = await galleryItems(c, f, entry.id);
+    return entry;
   }
 
   async function queryEntries(
@@ -908,6 +935,17 @@ export function createCms(options: CmsOptions) {
     const res = await store.query(c, query, recordCtx());
     if (!res || !Array.isArray(res.entries)) str(undefined, 'query result');
     const entries = res.entries.map((e) => cleanEntry(c, e, locale));
+    if (media && entries.length > 0) {
+      // Lists show a gallery by its cover: only galleries that are list columns, one photo each.
+      const columns = new Set(recordListConfig(c).columns);
+      for (const f of galleriesOf(c).filter((g) => columns.has(g.path))) {
+        const covers = await media.covers(c, f, entries.map((e) => e.id), recordCtx());
+        for (const e of entries) {
+          const cover = covers?.[e.id];
+          e.values[f.path] = cover ? normalizeMediaItems([cover], media.name).slice(0, 1) : [];
+        }
+      }
+    }
     if (withPermissions) await addRights(c, store, entries);
     return {
       entries,
@@ -920,7 +958,7 @@ export function createCms(options: CmsOptions) {
     const { c, store } = recordCollectionOrThrow(input.collection);
     const raw = await store.get(c, input.id, recordCtx());
     if (!raw) throw new CmsError('not_found', `no entry "${input.id}" in "${c.key}"`);
-    const entry = cleanEntry(c, raw, input.locale ?? defaultLocale);
+    const entry = await withGalleries(c, cleanEntry(c, raw, input.locale ?? defaultLocale));
     if (input.withPermissions) await addRights(c, store, [entry]);
     return entry;
   }
@@ -971,9 +1009,227 @@ export function createCms(options: CmsOptions) {
     if (!roleAllows(c, 'delete')) {
       throw new CmsError('forbidden', `your role may not delete entries of "${c.key}"`, { reason: 'role' });
     }
-    await store.remove(c, input.id, recordCtx({ ...(input.baseRevision !== undefined ? { baseRevision: input.baseRevision } : {}) }));
+    await removeWithPhotos(c, store, input.id, input.baseRevision);
     await afterRecordWrite({ op: 'deleteEntry', collection: c.key, ids: [input.id] });
     return { id: input.id, deleted: true };
+  }
+
+
+  /**
+   * Delete a record; a record with photos loses its photo files FIRST (storage
+   * permissions usually check the parent record, so once it is gone its files
+   * could no longer be deleted). Files gone but the record refused: `partial_failure`.
+   */
+  async function removeWithPhotos(c: RecordCollectionDef, store: RecordAdapter, id: string, baseRevision: string | undefined): Promise<void> {
+    const input = { id, baseRevision };
+    const galleries = media ? galleriesOf(c) : [];
+    let filesRemoved = 0;
+    if (galleries.length > 0) {
+      // Photos first: storage permissions usually check the parent record, so
+      // once the record is gone its files could no longer be deleted.
+      const entry = await store.get(c, input.id, recordCtx());
+      if (!entry) throw new CmsError('not_found', `no entry "${input.id}" in "${c.key}"`);
+      if (input.baseRevision !== undefined && entry.revision !== input.baseRevision) {
+        throw new CmsError('conflict', `entry "${input.id}" of "${c.key}" changed since it was read`, {
+          id: input.id,
+          expected: input.baseRevision,
+          current: entry.revision,
+        });
+      }
+      if (store.permissions) {
+        // When the host can tell, refuse before any file is touched.
+        const rights = await store.permissions(c, [input.id], recordCtx());
+        if (rights[input.id] && !rights[input.id]!.remove) {
+          throw new CmsError('forbidden', `you may not delete entry "${input.id}" of "${c.key}"`, { id: input.id });
+        }
+      }
+      for (const f of galleries) {
+        try {
+          filesRemoved += (await (media as MediaAdapter).clear(c, f, input.id, recordCtx())).removed;
+        } catch (err) {
+          if (filesRemoved === 0) throw err;
+          await afterRecordWrite({ op: 'removeRecordMedia', collection: c.key, ids: [input.id], field: f.path });
+          throw partial(`some photos of entry "${input.id}" were deleted, then deleting the others failed: the entry was not deleted`, err, {
+            done: ['some_photos'],
+            failed: ['photos', 'entry'],
+          });
+        }
+      }
+    }
+    try {
+      await store.remove(c, input.id, recordCtx({ ...(input.baseRevision !== undefined ? { baseRevision: input.baseRevision } : {}) }));
+    } catch (err) {
+      if (filesRemoved === 0) throw err;
+      await afterRecordWrite({ op: 'removeRecordMedia', collection: c.key, ids: [input.id] });
+      throw partial(`the photos of entry "${input.id}" were deleted, but the entry itself was not`, err, { done: ['photos'], failed: ['entry'], photos: filesRemoved });
+    }
+  }
+
+  /** A `partial_failure` that keeps the code of the step that failed. */
+  function partial(message: string, cause: unknown, details: Record<string, unknown>): CmsError {
+    const e = toCmsError(cause);
+    if (e.code === 'partial_failure') return e;
+    return new CmsError('partial_failure', message, { ...details, cause: e.code });
+  }
+
+  /* --------------------------- record photos (v2) --------------------------- */
+
+  /** The checks before every media write: collection, writable gallery, visible entry, revision. */
+  async function mediaTarget(input: { collection: string; id: string; field: string; baseRevision?: string }): Promise<{
+    c: RecordCollectionDef;
+    field: FieldDef;
+    m: MediaAdapter;
+  }> {
+    const { c, store } = recordCollectionOrThrow(input.collection);
+    const field = c.fields.find((f) => f.path === input.field);
+    if (!field || field.kind !== 'gallery') {
+      throw new CmsError('field_not_editable', `"${input.field}" is not a gallery of "${c.key}"`, { collection: c.key, path: input.field });
+    }
+    if (!media) throw new CmsError('unsupported', `the ${store.name} adapter stores no photos (no media adapter)`);
+    requireRecordWrite(c);
+    if (field.readOnly) {
+      throw new CmsError('field_not_editable', `"${field.path}" of "${c.key}" is read-only`, { collection: c.key, path: field.path, reason: 'read_only' });
+    }
+    if (access.actor === 'ai' && field.ai?.locked) {
+      throw new CmsError('field_not_editable', `"${field.path}" of "${c.key}" is locked for AI`, { collection: c.key, path: field.path, reason: 'ai_locked' });
+    }
+    const entry = await store.get(c, input.id, recordCtx());
+    if (!entry) throw new CmsError('not_found', `no entry "${input.id}" in "${c.key}"`);
+    if (input.baseRevision !== undefined && entry.revision !== input.baseRevision) {
+      throw new CmsError('conflict', `entry "${input.id}" of "${c.key}" changed since it was read`, {
+        id: input.id,
+        expected: input.baseRevision,
+        current: entry.revision,
+      });
+    }
+    return { c, field, m: media };
+  }
+
+  function altOrThrow(c: RecordCollectionDef, field: FieldDef, alt: unknown): string | null {
+    const r = checkMediaAlt(field, alt);
+    if ('issue' in r) {
+      throw new CmsError('validation_failed', `invalid photo description for "${c.key}": ${r.issue.message}`, { collection: c.key, issues: [r.issue] });
+    }
+    return r.value;
+  }
+
+  /** After a successful media write: expire caches, then read the gallery back (the write stands even if that fails). */
+  async function afterMediaWrite(
+    c: RecordCollectionDef,
+    field: FieldDef,
+    id: string,
+    op: 'uploadRecordMedia' | 'reorderRecordMedia' | 'updateRecordMedia' | 'removeRecordMedia',
+    mediaIds: string[],
+  ): Promise<MediaItem[] | null> {
+    await afterRecordWrite({ op, collection: c.key, ids: [id], field: field.path, mediaIds });
+    try {
+      return await galleryItems(c, field, id);
+    } catch {
+      return null;
+    }
+  }
+
+  async function uploadRecordMedia(input: {
+    collection: string;
+    id: string;
+    field: string;
+    contentType: string;
+    dataBase64: string;
+    alt?: string | null;
+    baseRevision?: string;
+  }): Promise<{ id: string; field: string; item: MediaItem; items: MediaItem[] | null }> {
+    const { c, field, m } = await mediaTarget(input);
+    const alt = altOrThrow(c, field, input.alt ?? null);
+    const file = checkMediaFile(field, input);
+    const { maxItems } = galleryOptions(field);
+    const current = await galleryItems(c, field, input.id);
+    if (current.length >= maxItems) {
+      throw new CmsError('validation_failed', `"${field.path}" holds at most ${maxItems} photos`, {
+        collection: c.key,
+        issues: [{ path: field.path, code: 'max_items', message: `more than ${maxItems} items` }],
+      });
+    }
+    const raw = await m.upload(c, field, input.id, { ...file, alt }, recordCtx());
+    const [added] = normalizeMediaItems([raw], m.name);
+    if (!added) throw new CmsError('internal', `the ${m.name} media adapter returned an invalid item`);
+    const items = await afterMediaWrite(c, field, input.id, 'uploadRecordMedia', [added.id]);
+    const item = items?.find((i) => i.id === added.id) ?? { ...added, position: current.length };
+    return { id: input.id, field: field.path, item, items };
+  }
+
+  async function reorderRecordMedia(input: {
+    collection: string;
+    id: string;
+    field: string;
+    order: string[];
+    baseRevision?: string;
+  }): Promise<{ id: string; field: string; items: MediaItem[] | null }> {
+    const { c, field, m } = await mediaTarget(input);
+    const order = input.order;
+    if (!Array.isArray(order) || order.length > 1000 || !order.every((x) => typeof x === 'string' && x.length > 0 && x.length <= 256)) {
+      throw new CmsError('bad_request', 'input.order must be the list of photo ids in the new order');
+    }
+    if (new Set(order).size !== order.length) throw new CmsError('bad_request', 'input.order lists a photo twice');
+    const current = await galleryItems(c, field, input.id);
+    const ids = current.map((i) => i.id);
+    if (order.length !== ids.length || !order.every((x) => ids.includes(x))) {
+      throw new CmsError('conflict', `the photos of "${field.path}" changed since they were read: reload them`, {
+        reason: 'media_changed',
+        current: ids,
+      });
+    }
+    if (order.every((x, i) => x === ids[i])) return { id: input.id, field: field.path, items: current };
+    await m.reorder(c, field, input.id, [...order], recordCtx());
+    const items = await afterMediaWrite(c, field, input.id, 'reorderRecordMedia', [...order]);
+    return { id: input.id, field: field.path, items };
+  }
+
+  async function updateRecordMedia(input: {
+    collection: string;
+    id: string;
+    field: string;
+    mediaId: string;
+    alt: string | null;
+    baseRevision?: string;
+  }): Promise<{ id: string; field: string; item: MediaItem | null; items: MediaItem[] | null }> {
+    const { c, field, m } = await mediaTarget(input);
+    const alt = altOrThrow(c, field, input.alt);
+    const current = await galleryItems(c, field, input.id);
+    if (!current.some((i) => i.id === input.mediaId)) {
+      throw new CmsError('not_found', `no photo "${input.mediaId}" in "${field.path}" of entry "${input.id}"`);
+    }
+    await m.update(c, field, input.id, input.mediaId, { alt }, recordCtx());
+    const items = await afterMediaWrite(c, field, input.id, 'updateRecordMedia', [input.mediaId]);
+    return { id: input.id, field: field.path, item: items?.find((i) => i.id === input.mediaId) ?? null, items };
+  }
+
+  async function removeRecordMedia(input: {
+    collection: string;
+    id: string;
+    field: string;
+    mediaId: string;
+    baseRevision?: string;
+  }): Promise<{ id: string; field: string; removed: string; items: MediaItem[] | null }> {
+    // Hard rule, before anything else: AI never deletes, photos included.
+    if (access.actor === 'ai') {
+      throw new CmsError('forbidden', 'AI callers cannot delete photos', { reason: 'ai_cannot_delete' });
+    }
+    const { c, field, m } = await mediaTarget(input);
+    const current = await galleryItems(c, field, input.id);
+    if (!current.some((i) => i.id === input.mediaId)) {
+      throw new CmsError('not_found', `no photo "${input.mediaId}" in "${field.path}" of entry "${input.id}"`);
+    }
+    try {
+      await m.remove(c, field, input.id, input.mediaId, recordCtx());
+    } catch (err) {
+      // The file may be gone even though the row stayed: expire caches either way.
+      if (toCmsError(err).code === 'partial_failure') {
+        await afterRecordWrite({ op: 'removeRecordMedia', collection: c.key, ids: [input.id], field: field.path, mediaIds: [input.mediaId] });
+      }
+      throw err;
+    }
+    const items = await afterMediaWrite(c, field, input.id, 'removeRecordMedia', [input.mediaId]);
+    return { id: input.id, field: field.path, removed: input.mediaId, items };
   }
 
   async function entryHistory(input: { collection: string; id: string; limit?: number }): Promise<{ entries: RecordHistoryEntry[] }> {
@@ -1114,7 +1370,7 @@ export function createCms(options: CmsOptions) {
     if (!recordBulkConfig(c)?.delete) throw new CmsError('unsupported', `"${c.key}" does not allow deleting in bulk`);
     const items = bulkItems(input.items);
     return runBulk(c, 'deleteEntries', items, async (item) => {
-      await store.remove(c, item.id, recordCtx(item.baseRevision !== undefined ? { baseRevision: item.baseRevision } : undefined));
+      await removeWithPhotos(c, store, item.id, item.baseRevision);
       return undefined;
     });
   }
@@ -1151,5 +1407,9 @@ export function createCms(options: CmsOptions) {
     entryHistory: guarded(entryHistory),
     updateEntries: guarded(updateEntries),
     deleteEntries: guarded(deleteEntries),
+    uploadRecordMedia: guarded(uploadRecordMedia),
+    reorderRecordMedia: guarded(reorderRecordMedia),
+    updateRecordMedia: guarded(updateRecordMedia),
+    removeRecordMedia: guarded(removeRecordMedia),
   };
 }

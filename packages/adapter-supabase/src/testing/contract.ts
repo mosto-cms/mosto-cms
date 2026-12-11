@@ -6,7 +6,7 @@
  * contract against a real Supabase project (see test/integration.test.ts).
  */
 import type { Ctx, Principal, RecordRights } from '@mosto-cms/core';
-import type { RecordContractFixture, RecordContractSubject } from '@mosto-cms/core/testing';
+import type { MediaContractFixture, MediaContractSubject, RecordContractFixture, RecordContractSubject } from '@mosto-cms/core/testing';
 import { createSupabaseRecordAdapter, type SupabaseRecordAdapterOptions } from '../adapter.js';
 import type { RightsRow, SupabaseCollectionMapping } from '../mapping.js';
 import { createFakeSupabase, type FakeAuth, type FakeFunction, type FakePolicy, type FakeRow, type FakeSupabase } from './fake-supabase.js';
@@ -98,7 +98,7 @@ export function contractDatabase(fixture: RecordContractFixture, extra: { functi
       // The probe a host would write in SQL: the ids, among those asked, the caller may change.
       [CONTRACT_RIGHTS_FUNCTION]: (args, auth, db) => {
         const ids = Array.isArray(args.ids) ? (args.ids as unknown[]).map(String) : [];
-        return db.rows('items').filter((r) => r.shop_id === CONTRACT_SCOPE && ids.includes(String(r.id)) && mayWrite(r, auth)).map((r) => r.id);
+        return db.rows('items').filter((r) => r.shop_id === CONTRACT_SCOPE && ids.includes(String(r.id)) && mayWrite(r, auth, db)).map((r) => r.id);
       },
       ...extra.functions,
     },
@@ -121,5 +121,109 @@ export function fakeContractSetup(extra: Partial<Omit<SupabaseRecordAdapterOptio
       ...options,
     });
     return { adapter, db };
+  };
+}
+
+/* --------------------------------- photos --------------------------------- */
+
+/** The gallery mapping of the media contract fixture: a child table and a bucket (fake shop data). */
+export function contractGalleryMapping(): NonNullable<SupabaseCollectionMapping['gallery']> {
+  return {
+    photos: { table: 'item_photos', foreignKey: 'item_id', file: 'storage_path', order: 'position', alt: 'alt', bucket: 'item-photos' },
+  };
+}
+
+/**
+ * The media contract fixture as fake tables and a fake bucket. Photo rows and
+ * files follow the parent item's write rule (as storage policies that check
+ * the parent row): everyone authenticated reads photo rows, only a writer of
+ * the item sees, adds and deletes its files.
+ */
+export function mediaContractDatabase(fixture: MediaContractFixture): FakeSupabase {
+  const base = contractDatabase(fixture);
+  const items = base.rows('items');
+  const parentOf = (db: { rows(t: string): FakeRow[] }, id: unknown) => db.rows('items').find((r) => r.id === id);
+  const writer: FakePolicy = (row, auth, db) => {
+    const parent = parentOf(db, row.item_id);
+    return Boolean(parent) && mayWrite(parent as FakeRow, auth, db);
+  };
+  const fileWriter = (path: string, auth: FakeAuth, db: { rows(t: string): FakeRow[] }) => {
+    const parent = parentOf(db, path.split('/')[0]);
+    return Boolean(parent) && mayWrite(parent as FakeRow, auth, db as never);
+  };
+  const photoRows: FakeRow[] = [];
+  const objects: Record<string, string> = {};
+  for (const [itemId, list] of Object.entries(fixture.photos)) {
+    list.forEach((p, i) => {
+      const path = `${itemId}/${p.id}.jpg`;
+      objects[path] = 'image/jpeg';
+      photoRows.push({ id: p.id, item_id: itemId, storage_path: path, position: i, alt: p.alt });
+    });
+  }
+  return createFakeSupabase({
+    tables: {
+      items: {
+        columns: {
+          id: { type: 'text' },
+          shop_id: { type: 'text', notNull: true },
+          title: { type: 'text', notNull: true },
+          category: { type: 'text', notNull: true },
+          price: { type: 'numeric' },
+          stock: { type: 'int' },
+          featured: { type: 'bool' },
+          released_on: { type: 'date' },
+          owner: { type: 'text' },
+          published: { type: 'bool' },
+          notes: { type: 'text' },
+          updated_at: { type: 'timestamptz', notNull: true },
+        },
+        touch: 'updated_at',
+        rls: { select: (_row, auth) => auth.role === 'authenticated', insert: mayWrite, update: mayWrite, delete: mayWrite },
+        rows: items.map(({ updated_at: _u, ...r }) => r),
+      },
+      people: {
+        columns: { id: { type: 'text' }, shop_id: { type: 'text', notNull: true }, name: { type: 'text', notNull: true }, updated_at: { type: 'timestamptz', notNull: true } },
+        touch: 'updated_at',
+        rls: { select: (_row, auth) => auth.role === 'authenticated' },
+        rows: base.rows('people').map(({ updated_at: _u, ...r }) => r),
+      },
+      item_photos: {
+        columns: {
+          id: { type: 'text' },
+          item_id: { type: 'text', notNull: true },
+          storage_path: { type: 'text', notNull: true },
+          position: { type: 'int', notNull: true },
+          alt: { type: 'text' },
+        },
+        rls: { select: (_row, auth) => auth.role === 'authenticated', insert: writer, update: writer, delete: writer },
+        rows: photoRows,
+      },
+    },
+    buckets: {
+      'item-photos': {
+        public: true,
+        maxBytes: 15 * 1024 * 1024,
+        mimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'image/avif'],
+        policies: { select: fileWriter, insert: fileWriter, delete: fileWriter },
+        objects,
+      },
+    },
+  });
+}
+
+/** A `runMediaAdapterContract` setup: the adapter with a gallery mapping on the fake. */
+export function fakeMediaContractSetup(extra: Partial<Omit<SupabaseRecordAdapterOptions, 'schema' | 'client'>> = {}) {
+  return (fixture: MediaContractFixture): MediaContractSubject & { db: FakeSupabase } => {
+    const db = mediaContractDatabase(fixture);
+    const collections = contractMappings();
+    collections.items = { ...collections.items!, gallery: contractGalleryMapping() };
+    const adapter = createSupabaseRecordAdapter({
+      schema: fixture.schema,
+      collections,
+      client: (ctx) => db.client(authOf(ctx.principal)),
+      onError: () => {},
+      ...extra,
+    });
+    return { adapter, db, objects: () => db.objects('item-photos') };
   };
 }

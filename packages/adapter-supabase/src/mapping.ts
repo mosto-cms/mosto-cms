@@ -61,6 +61,57 @@ export type RightsProbe = {
   fields?: string[];
 };
 
+/**
+ * Where the photos of one `gallery` field live: a child table (one row per
+ * photo) and a Storage bucket (the files). Every call uses the signed-in
+ * user's own client for both, so the table's row-level security and the
+ * bucket's storage policies decide.
+ */
+export type GalleryMapping = {
+  /** Child table, one row per photo. */
+  table: string;
+  /** Its primary key column. Default "id". */
+  id?: string;
+  /** Column holding the parent record's id. */
+  foreignKey: string;
+  /** Column holding the object path in the bucket. */
+  file: string;
+  /** Integer column with the order (0 = the cover). */
+  order: string;
+  /** Column with the photo's description. Without it, descriptions cannot be stored (`unsupported`). */
+  alt?: string;
+  /** Storage bucket of the files. */
+  bucket: string;
+  /**
+   * Folder of a record's files, ending with "/". Default `<recordId>/` (a
+   * record id with "/", "\\" or ".." is refused). Object names inside it are
+   * `<random uuid>.<ext>`, never the uploader's file name.
+   */
+  folder?: (recordId: string, ctx: Ctx) => string;
+  /** Public URL of a stored path. Default: the bucket's `getPublicUrl` (a public bucket). */
+  url?: (path: string) => string;
+  /** Hard limit of photos per record, checked again by the adapter (the schema's `maxItems` is checked first by the core). */
+  maxItems?: number;
+  /** `clear` (before the record is deleted) also removes files in the record's folder that no row lists. Default true. */
+  clearFolder?: boolean;
+};
+
+/** A gallery mapping checked, with defaults. */
+export type ResolvedGallery = {
+  path: string;
+  table: string;
+  id: string;
+  foreignKey: string;
+  file: string;
+  order: string;
+  alt: string | null;
+  bucket: string;
+  folder: ((recordId: string, ctx: Ctx) => string) | null;
+  url: ((path: string) => string) | null;
+  maxItems: number | null;
+  clearFolder: boolean;
+};
+
 /** How one record collection maps onto a table. Every name is a plain column name. */
 export type SupabaseCollectionMapping = {
   /** Table (or auto-updatable view). */
@@ -112,6 +163,8 @@ export type SupabaseCollectionMapping = {
    * decides every write. See the README, "Row rights".
    */
   rights?: RightsRule | RightsProbe;
+  /** Photos: one entry per `gallery` field of the collection (field path → where its photos live). */
+  gallery?: Record<string, GalleryMapping>;
 };
 
 /** A mapping checked against the schema, with every default applied. */
@@ -137,6 +190,8 @@ export type ResolvedMapping = {
   } | null;
   /** A relation target derived from `relations`: reads only. */
   readOnly: boolean;
+  /** Gallery field path → its photos. */
+  galleries: Map<string, ResolvedGallery>;
 };
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
@@ -162,7 +217,7 @@ function ident(value: unknown, where: string): string {
 
 function resolveOne(c: RecordCollectionDef, m: SupabaseCollectionMapping, where: string): ResolvedMapping {
   if (m == null || typeof m !== 'object') throw new MappingError(`${where} must be an object`);
-  const known = new Set(['table', 'id', 'revision', 'scope', 'columns', 'search', 'relations', 'defaults', 'status', 'select', 'count', 'rights']);
+  const known = new Set(['table', 'id', 'revision', 'scope', 'columns', 'search', 'relations', 'defaults', 'status', 'select', 'count', 'rights', 'gallery']);
   for (const k of Object.keys(m)) if (!known.has(k)) throw new MappingError(`${where}.${k} is not a mapping option`);
   const table = ident(m.table, `${where}.table`);
   const id = ident(m.id ?? 'id', `${where}.id`);
@@ -179,7 +234,9 @@ function resolveOne(c: RecordCollectionDef, m: SupabaseCollectionMapping, where:
     throw new MappingError(`${where}.count must be "exact", "planned", "estimated" or false`);
   }
 
-  const declared = new Map(c.fields.map((f) => [f.path, f]));
+  // Galleries have no column: their photos live in a child table (see `gallery`).
+  const columnFields = c.fields.filter((f) => f.kind !== 'gallery');
+  const declared = new Map(columnFields.map((f) => [f.path, f]));
   const columns = m.columns ?? {};
   if (typeof columns !== 'object' || Array.isArray(columns)) throw new MappingError(`${where}.columns must be an object`);
   for (const path of Object.keys(columns)) {
@@ -187,7 +244,7 @@ function resolveOne(c: RecordCollectionDef, m: SupabaseCollectionMapping, where:
   }
   const columnOf = new Map<string, string>();
   const fieldByColumn = new Map<string, string>();
-  for (const f of c.fields) {
+  for (const f of columnFields) {
     const explicit = columns[f.path];
     if (explicit === undefined && !isIdentifier(f.path)) {
       throw new MappingError(`${where}.columns: field "${f.path}" of "${c.key}" needs a column (its path is not a column name)`);
@@ -217,13 +274,31 @@ function resolveOne(c: RecordCollectionDef, m: SupabaseCollectionMapping, where:
     search = list.search.map((p) => columnOf.get(p) as string);
   }
 
-  let listFields = c.fields;
+  let listFields = columnFields;
   if (m.select !== undefined) {
     if (!Array.isArray(m.select)) throw new MappingError(`${where}.select must be a list of field paths`);
-    for (const p of m.select) if (!declared.has(p)) throw new MappingError(`${where}.select: "${p}" is not a field of "${c.key}"`);
+    for (const p of m.select) {
+      if (!declared.has(p) && !c.fields.some((f) => f.path === p && f.kind === 'gallery')) throw new MappingError(`${where}.select: "${p}" is not a field of "${c.key}"`);
+    }
     const keep = new Set([...m.select, ...list.sort.fields]);
     if (list.sort.default) keep.add(list.sort.default.field);
-    listFields = c.fields.filter((f) => keep.has(f.path));
+    listFields = columnFields.filter((f) => keep.has(f.path));
+  }
+
+  const galleries = new Map<string, ResolvedGallery>();
+  const gm = m.gallery ?? {};
+  if (gm == null || typeof gm !== 'object' || Array.isArray(gm)) throw new MappingError(`${where}.gallery must be an object (field path → mapping)`);
+  for (const [path, g] of Object.entries(gm)) {
+    const gw = `${where}.gallery["${path}"]`;
+    const f = c.fields.find((x) => x.path === path);
+    if (!f) throw new MappingError(`${gw}: "${path}" is not a field of "${c.key}"`);
+    if (f.kind !== 'gallery') throw new MappingError(`${gw}: "${path}" is not a gallery field`);
+    galleries.set(path, resolveGallery(g, gw, path));
+  }
+  for (const f of c.fields) {
+    if (f.kind === 'gallery' && !galleries.has(f.path)) {
+      throw new MappingError(`${where}.gallery: the gallery "${f.path}" of "${c.key}" needs a mapping (table, foreignKey, file, order, bucket)`);
+    }
   }
 
   if (m.status !== undefined) {
@@ -246,7 +321,7 @@ function resolveOne(c: RecordCollectionDef, m: SupabaseCollectionMapping, where:
     id,
     revision,
     scope: m.scope ?? null,
-    fields: c.fields,
+    fields: columnFields,
     columnOf,
     search,
     defaults: m.defaults ?? null,
@@ -254,6 +329,7 @@ function resolveOne(c: RecordCollectionDef, m: SupabaseCollectionMapping, where:
     count: m.count ?? 'exact',
     rights,
     readOnly: false,
+    galleries,
   };
 }
 
@@ -277,6 +353,46 @@ function resolveRights(r: SupabaseCollectionMapping['rights'], where: string, de
     probe: fn ? { rpc: fn, ...(r.args ? { args: r.args } : {}) } : null,
     fields: r.fields ? [...r.fields] : null,
   };
+}
+
+function resolveGallery(g: GalleryMapping, gw: string, path: string): ResolvedGallery {
+  if (g == null || typeof g !== 'object') throw new MappingError(`${gw} must be { table, foreignKey, file, order, alt?, bucket, folder?, url?, maxItems? }`);
+  const known = new Set(['table', 'id', 'foreignKey', 'file', 'order', 'alt', 'bucket', 'folder', 'url', 'maxItems', 'clearFolder']);
+  for (const k of Object.keys(g)) if (!known.has(k)) throw new MappingError(`${gw}.${k} is not a gallery mapping option`);
+  const out: ResolvedGallery = {
+    path,
+    table: ident(g.table, `${gw}.table`),
+    id: ident(g.id ?? 'id', `${gw}.id`),
+    foreignKey: ident(g.foreignKey, `${gw}.foreignKey`),
+    file: ident(g.file, `${gw}.file`),
+    order: ident(g.order, `${gw}.order`),
+    alt: g.alt === undefined ? null : ident(g.alt, `${gw}.alt`),
+    bucket: '',
+    folder: null,
+    url: null,
+    maxItems: null,
+    clearFolder: g.clearFolder ?? true,
+  };
+  const cols = [out.id, out.foreignKey, out.file, out.order, ...(out.alt ? [out.alt] : [])];
+  if (new Set(cols).size !== cols.length) throw new MappingError(`${gw}: id, foreignKey, file, order and alt must be different columns`);
+  if (typeof g.bucket !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(g.bucket)) {
+    throw new MappingError(`${gw}.bucket must be a bucket name (letters, digits, . _ -)`);
+  }
+  out.bucket = g.bucket;
+  if (g.folder !== undefined) {
+    if (typeof g.folder !== 'function') throw new MappingError(`${gw}.folder must be a function (recordId, ctx) => "folder/"`);
+    out.folder = g.folder;
+  }
+  if (g.url !== undefined) {
+    if (typeof g.url !== 'function') throw new MappingError(`${gw}.url must be a function (path) => URL`);
+    out.url = g.url;
+  }
+  if (g.maxItems !== undefined) {
+    if (!(Number.isInteger(g.maxItems) && g.maxItems > 0)) throw new MappingError(`${gw}.maxItems must be a positive integer`);
+    out.maxItems = g.maxItems;
+  }
+  if (typeof out.clearFolder !== 'boolean') throw new MappingError(`${gw}.clearFolder must be a boolean`);
+  return out;
 }
 
 /** The read-only mapping of a relation target that has no mapping of its own. */
@@ -312,6 +428,7 @@ function deriveTarget(target: RecordCollectionDef, r: RelationMapping, where: st
     count: 'exact',
     rights: null,
     readOnly: true,
+    galleries: new Map(),
   };
 }
 

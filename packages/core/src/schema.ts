@@ -37,7 +37,7 @@ export const FILE_FIELD_KINDS = [
 ] as const;
 
 /** Kinds added by schema v2, available in record collections only. */
-export const RECORD_FIELD_KINDS = ['number', 'boolean', 'select', 'date', 'relation'] as const;
+export const RECORD_FIELD_KINDS = ['number', 'boolean', 'select', 'date', 'relation', 'gallery'] as const;
 
 export const FIELD_KINDS = [...FILE_FIELD_KINDS, ...RECORD_FIELD_KINDS] as const;
 
@@ -49,6 +49,31 @@ export const LIST_KINDS: ReadonlySet<FieldKind> = new Set(['list', 'imageList'])
 
 /** Kinds that only record collections may use. */
 export const RECORD_ONLY_KINDS: ReadonlySet<FieldKind> = new Set(RECORD_FIELD_KINDS);
+
+/**
+ * `gallery` (record collections only): an ordered list of photos stored as
+ * child rows plus files (a storage bucket), reached through the record
+ * adapter's `media` (a `MediaAdapter`). Its value is read-only in
+ * `createEntry`/`updateEntry`: photos change one action at a time with
+ * `uploadRecordMedia`, `reorderRecordMedia`, `updateRecordMedia` and
+ * `removeRecordMedia`. Defaults of its options:
+ */
+export const GALLERY_DEFAULTS = {
+  /** Web images the core can recognise by their first bytes. */
+  accept: ['image/jpeg', 'image/png', 'image/webp', 'image/avif'] as string[],
+  /**
+   * 3,000,000 bytes: in base64 that is about 4.0 MB of JSON, under the
+   * 4.5 MB request body limit of serverless functions on Vercel.
+   */
+  maxBytes: 3_000_000,
+  maxItems: 30,
+  altMaxLength: 250,
+} as const;
+
+/** MIME types a gallery may accept (each is checked against the file's first bytes). */
+export const GALLERY_TYPES: readonly string[] = ['image/jpeg', 'image/png', 'image/webp', 'image/avif', 'image/gif'];
+/** Hard ceiling of a gallery's `maxBytes` (a larger file needs another upload path). */
+export const GALLERY_MAX_BYTES_LIMIT = 25 * 1024 * 1024;
 
 /** A label: one string, or one string per locale (`{ "it": "Titolo", "en": "Title" }`). */
 export type Label = string | Record<string, string>;
@@ -95,6 +120,12 @@ export type FieldDef = {
   target?: string;
   /** Record collections: shown (lists, sort, filters) but never written by the CMS. */
   readOnly?: boolean;
+  /** `gallery`: max size of one file in bytes (default 3,000,000; see GALLERY_DEFAULTS). */
+  maxBytes?: number;
+  /** `gallery`: every photo needs a description (alt text). Default false. */
+  altRequired?: boolean;
+  /** `gallery`: max characters of a photo's description (default 250). */
+  altMaxLength?: number;
 };
 
 export type CollectionType = 'single' | 'list';
@@ -337,6 +368,7 @@ export type NormalizedListConfig = {
   pageSize: number;
 };
 
+/** Kinds shown as default list columns (a gallery is a column only when listed explicitly). */
 const SCALAR_COLUMN_KINDS: ReadonlySet<FieldKind> = new Set([
   'text',
   'url',
@@ -689,6 +721,25 @@ function validateField(
   }
   if (f.readOnly !== undefined && typeof f.readOnly !== 'boolean') {
     at(`${fw}.readOnly`, 'must be a boolean');
+  }
+  if (only('maxBytes', ['gallery']) && !(Number.isInteger(f.maxBytes) && (f.maxBytes as number) > 0 && (f.maxBytes as number) <= GALLERY_MAX_BYTES_LIMIT)) {
+    at(`${fw}.maxBytes`, `must be a positive integer up to ${GALLERY_MAX_BYTES_LIMIT}`);
+  }
+  if (only('altRequired', ['gallery']) && typeof f.altRequired !== 'boolean') at(`${fw}.altRequired`, 'must be a boolean');
+  if (only('altMaxLength', ['gallery']) && !(Number.isInteger(f.altMaxLength) && (f.altMaxLength as number) > 0 && (f.altMaxLength as number) <= 2000)) {
+    at(`${fw}.altMaxLength`, 'must be an integer from 1 to 2000');
+  }
+  if (kind === 'gallery') {
+    if (f.required !== undefined && f.required !== false) {
+      at(`${fw}.required`, 'a gallery cannot be required (a new entry has no photos until it is saved)');
+    }
+    if (f.maxLength !== undefined) at(`${fw}.maxLength`, 'use altMaxLength for a gallery');
+    if (Array.isArray(f.accept)) {
+      const bad = (f.accept as unknown[]).filter((t) => !GALLERY_TYPES.includes(t as string));
+      if (bad.length > 0 || f.accept.length === 0) {
+        at(`${fw}.accept`, `a gallery accepts only ${GALLERY_TYPES.join(', ')}`);
+      }
+    }
   }
 }
 
