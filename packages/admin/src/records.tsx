@@ -9,7 +9,7 @@
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
-import type { FieldDef, RecordRights, ValueIssue } from '@mosto-cms/core';
+import { recordPreviewUrl, type FieldDef, type RecordRights, type ValueIssue } from '@mosto-cms/core';
 
 import { AdminError } from './client.js';
 import { useStore, useUi } from './context.js';
@@ -38,6 +38,7 @@ import {
   type RecordEntry,
   type SortState,
 } from './records-model.js';
+import { BulkBar, BulkReportNotice, confirmText, retryableIds, runBulkAction, type BulkAction, type BulkReport } from './records-bulk.js';
 import { errorText, Notice, Spinner, useStableId } from './ui.js';
 
 /* ------------------------------- context ------------------------------- */
@@ -171,6 +172,9 @@ function RecordList({ info, nonce, onOpen, onNew, onExit }: { info: RecordCollec
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busyRow, setBusyRow] = useState<string | null>(null);
+  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
+  const [progress, setProgress] = useState<{ done: number; count: number } | null>(null);
+  const [report, setReport] = useState<BulkReport | null>(null);
   const seq = useRef(0);
 
   const rawKey = JSON.stringify({ search, filterInputs });
@@ -216,6 +220,13 @@ function RecordList({ info, nonce, onOpen, onNew, onExit }: { info: RecordCollec
       .catch((err: unknown) => my === seq.current && fail(err))
       .finally(() => my === seq.current && setLoading(false));
   }, [queryKey]);
+
+  // A new search, filter or order starts a new selection.
+  const selectionKey = JSON.stringify({ s: debounced.search.trim(), filters, sort });
+  useEffect(() => {
+    setSelected(new Set());
+    setReport(null);
+  }, [selectionKey]);
 
   // Titles of related entries shown in relation columns.
   const relationColumns = info.list.columns.map((p) => byPath.get(p)).filter((f): f is FieldDef => f?.kind === 'relation' && Boolean(f.target));
@@ -279,6 +290,58 @@ function RecordList({ info, nonce, onOpen, onNew, onExit }: { info: RecordCollec
       } else setNotice(code === 'forbidden' ? t('records.forbidden') : errorText(err, t));
     } finally {
       setBusyRow(null);
+    }
+  };
+
+  /* selection and bulk changes */
+  const bulkOn = info.capabilities.bulkUpdate === true || info.capabilities.bulkDelete === true;
+  const canEditRow = (e: RecordEntry) => (e.can ? e.can.update : info.capabilities.update);
+  const selectable = data ? data.entries.filter(canEditRow) : [];
+  const allOnPage = selectable.length > 0 && selectable.every((e) => selected.has(e.id));
+  const someOnPage = selectable.some((e) => selected.has(e.id));
+  const toggleRow = (id: string) =>
+    setSelected((s) => {
+      const next = new Set(s);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  const reloadKeeping = async (keep: string[]) => {
+    const my = ++seq.current;
+    try {
+      const r = await query();
+      if (my !== seq.current) return;
+      setData({ entries: r.entries, next: r.next, total: r.total });
+      rec.putTitles(info.key, r.entries);
+      const present = new Set(r.entries.map((e) => e.id));
+      setSelected(new Set(keep.filter((id) => present.has(id))));
+    } catch (err) {
+      if (my === seq.current) fail(err);
+    }
+  };
+
+  const doBulk = async (action: BulkAction, only?: string[]) => {
+    const pool = data?.entries ?? [];
+    const wanted = new Set(only ?? [...selected]);
+    const chosen = pool.filter((e) => wanted.has(e.id) && canEditRow(e));
+    if (chosen.length === 0 || progress) return;
+    if (!(await rec.confirm(confirmText(info, action, chosen.length, t, lang, locales)))) return;
+    setReport(null);
+    setNotice(null);
+    setProgress({ done: 0, count: chosen.length });
+    try {
+      const r = await runBulkAction({ client: store.client, info, action, entries: chosen, t, lang, locales, onProgress: (done) => setProgress({ done, count: chosen.length }) });
+      setReport(r);
+      if (r.failures.length === 0) store.toast(r.action.kind === 'delete' ? t(r.ok === 1 ? 'bulk.deletedAll.one' : 'bulk.deletedAll.other', { count: r.ok }) : t(r.ok === 1 ? 'bulk.doneAll.one' : 'bulk.doneAll.other', { count: r.ok }));
+      await reloadKeeping(retryableIds(r));
+      if (r.failures.some((f) => f.code === 'unauthorized')) store.report(new AdminError('unauthorized', t('bulk.why.unauthorized'), 401));
+    } catch (err) {
+      // The whole call was refused (role, values, session): nothing was written.
+      if (err instanceof AdminError && err.code === 'unauthorized') store.report(err);
+      else setNotice(errCode(err) === 'forbidden' ? t('records.forbidden') : errorText(err, t));
+    } finally {
+      setProgress(null);
     }
   };
 
@@ -376,6 +439,12 @@ function RecordList({ info, nonce, onOpen, onNew, onExit }: { info: RecordCollec
         </Notice>
       ) : null}
 
+      {report ? <BulkReportNotice report={report} busy={progress !== null} onRetry={() => void doBulk(report.action, retryableIds(report))} onClose={() => setReport(null)} /> : null}
+
+      {bulkOn && selected.size > 0 ? (
+        <BulkBar info={info} count={selected.size} busy={progress !== null} progress={progress} onClear={() => setSelected(new Set())} onAction={(a) => void doBulk(a)} />
+      ) : null}
+
       {!data && loading ? <Spinner label={t('records.loading')} /> : null}
 
       {data && data.entries.length === 0 && !loading && !error ? (
@@ -391,10 +460,22 @@ function RecordList({ info, nonce, onOpen, onNew, onExit }: { info: RecordCollec
 
       {data && data.entries.length > 0 ? (
         <div className="mc-table-wrap" aria-busy={loading || undefined}>
-          <table className={`mc-table${leadImage ? ' mc-table-lead-image' : ''}`}>
+          <table className={`mc-table${leadImage ? ' mc-table-lead-image' : ''}${bulkOn ? ' mc-table-select' : ''}`}>
             <caption className="mc-sr">{label}</caption>
             <thead>
               <tr>
+                {bulkOn ? (
+                  <th scope="col" className="mc-col-check" data-sticky={0}>
+                    <Checkbox
+                      label={t('bulk.selectPage')}
+                      checked={allOnPage}
+                      indeterminate={someOnPage && !allOnPage}
+                      disabled={selectable.length === 0 || progress !== null}
+                      onChange={() => setSelected(allOnPage ? new Set() : new Set([...selected, ...selectable.map((e) => e.id)]))}
+                      testId="mc-select-page"
+                    />
+                  </th>
+                ) : null}
                 {columns.map((p, ci) => {
                   const f = byPath.get(p);
                   const name = p === status?.field ? fieldLabel(f, lang, locales) || t('records.status') : fieldLabel(f, lang, locales);
@@ -416,13 +497,27 @@ function RecordList({ info, nonce, onOpen, onNew, onExit }: { info: RecordCollec
                     </th>
                   );
                 })}
+                {info.preview ? (
+                  <th scope="col" className="mc-col-link">
+                    <span className="mc-sr">{t('records.viewOnline')}</span>
+                  </th>
+                ) : null}
               </tr>
             </thead>
             <tbody>
               {data.entries.map((e) => {
                 const title = e.title ?? e.id;
+                const editable = canEditRow(e);
+                // A lock only when this row is narrower than the collection (another person's row).
+                const locked = !editable && info.capabilities.update;
+                const preview = info.preview && (!status || isPublished(status, e.values[status.field])) ? recordPreviewUrl({ preview: info.preview }, e) : null;
                 return (
-                  <tr key={e.id} className="mc-tr" onClick={() => onOpen(e)}>
+                  <tr key={e.id} className={`mc-tr${selected.has(e.id) ? ' mc-tr-selected' : ''}${locked ? ' mc-tr-locked' : ''}`} onClick={() => onOpen(e)} data-testid="mc-record-row" data-locked={locked || undefined}>
+                    {bulkOn ? (
+                      <td className="mc-col-check" data-sticky={0} onClick={(ev) => ev.stopPropagation()}>
+                        <Checkbox label={locked ? `${t('bulk.selectRow', { title })}: ${t('records.readOnlyRow')}` : t('bulk.selectRow', { title })} checked={selected.has(e.id)} disabled={!editable || progress !== null} onChange={() => toggleRow(e.id)} />
+                      </td>
+                    ) : null}
                     {columns.map((p, ci) => {
                       const f = byPath.get(p) as FieldDef;
                       const sticky = ci === 0 ? 1 : ci === 1 && leadImage ? 2 : undefined;
@@ -448,14 +543,30 @@ function RecordList({ info, nonce, onOpen, onNew, onExit }: { info: RecordCollec
                                 onOpen(e);
                               }}
                             >
+                              {locked && !leadImage ? <LockIcon label={t('records.readOnlyRow')} /> : null}
                               {content || <span className="mc-muted">{isLead ? title : '—'}</span>}
                             </button>
+                          ) : locked && ci === 1 && leadImage ? (
+                            // The lock goes next to the name, not over the photo.
+                            <>
+                              <LockIcon label={t('records.readOnlyRow')} />
+                              {content}
+                            </>
                           ) : (
                             content
                           )}
                         </td>
                       );
                     })}
+                    {info.preview ? (
+                      <td className="mc-col-link" onClick={(ev) => ev.stopPropagation()}>
+                        {preview ? (
+                          <a className="mc-view-link" href={preview} target="_blank" rel="noopener noreferrer" aria-label={t('records.viewOnlineOf', { title })} title={t('records.viewOnline')}>
+                            ↗
+                          </a>
+                        ) : null}
+                      </td>
+                    ) : null}
                   </tr>
                 );
               })}
@@ -478,6 +589,25 @@ function RecordList({ info, nonce, onOpen, onNew, onExit }: { info: RecordCollec
         </div>
       ) : null}
     </div>
+  );
+}
+
+/** A real checkbox (keyboard and screen readers for free), with an optional mixed state. */
+function Checkbox({ label, checked, indeterminate = false, disabled, onChange, testId }: { label: string; checked: boolean; indeterminate?: boolean; disabled?: boolean; onChange(): void; testId?: string }) {
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = indeterminate;
+  }, [indeterminate]);
+  return <input ref={ref} type="checkbox" className="mc-check" aria-label={label} checked={checked} disabled={disabled} onChange={onChange} data-testid={testId} />;
+}
+
+function LockIcon({ label }: { label: string }) {
+  return (
+    <span className="mc-lock" role="img" aria-label={label} title={label}>
+      <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+        <path fill="currentColor" d="M8 1a3.5 3.5 0 0 0-3.5 3.5V7H4a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V8a1 1 0 0 0-1-1h-.5V4.5A3.5 3.5 0 0 0 8 1Zm-2 3.5a2 2 0 1 1 4 0V7H6V4.5Z" />
+      </svg>
+    </span>
   );
 }
 
@@ -658,7 +788,7 @@ function RecordForm({ info, id, can, onBack, onChanged, onCreated }: { info: Rec
     if (isNew || id === null) return;
     setLoadError(null);
     try {
-      const e = await store.client.call<RecordEntry>('getEntry', { collection: info.key, id, locale: rec.locale });
+      const e = await store.client.call<RecordEntry>('getEntry', { collection: info.key, id, locale: rec.locale, withPermissions: true });
       setEntry(e);
       setInputs(initialInputs(fields, e.values));
       setIssues({});
@@ -680,8 +810,12 @@ function RecordForm({ info, id, can, onBack, onChanged, onCreated }: { info: Rec
   }, [dirty, setDirty]);
   useEffect(() => () => setDirty(false), [setDirty]);
 
-  const canUpdate = isNew ? info.capabilities.create : info.capabilities.update && (can?.update ?? true);
-  const canDelete = !isNew && info.capabilities.delete && (can?.remove ?? true);
+  // The rights of this row as read with it (fresher than the list's), else the list's, else the collection's.
+  const rights = entry?.can ?? can;
+  const canUpdate = isNew ? info.capabilities.create : info.capabilities.update && (rights?.update ?? true);
+  const canDelete = !isNew && info.capabilities.delete && (rights?.remove ?? true);
+  const status = info.status;
+  const preview = !isNew && entry && info.preview && (!status || isPublished(status, entry.values[status.field])) ? recordPreviewUrl({ preview: info.preview }, entry) : null;
   const title = isNew ? t('records.newTitle') : (entry?.title ?? id ?? '');
 
   const leave = async () => {
@@ -794,6 +928,11 @@ function RecordForm({ info, id, can, onBack, onChanged, onCreated }: { info: Rec
         <div className="mc-row" style={{ justifyContent: 'space-between' }}>
           <h1 className="mc-page-title">{title}</h1>
           {dirty ? <span className="mc-dirty">{t('records.unsaved')}</span> : null}
+          {preview ? (
+            <a className="mc-btn mc-btn-small" href={preview} target="_blank" rel="noopener noreferrer" aria-label={t('records.viewOnlineOf', { title })} data-testid="mc-record-preview">
+              {t('records.viewOnline')} ↗
+            </a>
+          ) : null}
         </div>
       </div>
 
@@ -820,7 +959,14 @@ function RecordForm({ info, id, can, onBack, onChanged, onCreated }: { info: Rec
             void save();
           }}
         >
-          {!canUpdate ? <Notice>{t('records.cannotEdit')}</Notice> : null}
+          {!canUpdate ? (
+            <Notice>
+              <span className="mc-row" style={{ gap: 8, flexWrap: 'nowrap', alignItems: 'flex-start' }} data-testid="mc-record-readonly">
+                <LockIcon label={t('records.readOnlyRow')} />
+                <span>{t('records.cannotEdit')}</span>
+              </span>
+            </Notice>
+          ) : null}
           {fields.map((f) => (
             <RecordField key={f.path} field={f} value={inputs[f.path] ?? null} issue={issues[f.path]} disabled={!canUpdate || Boolean(f.readOnly)} onChange={(v) => set(f.path, v)} />
           ))}
@@ -850,7 +996,8 @@ function RecordForm({ info, id, can, onBack, onChanged, onCreated }: { info: Rec
           ) : null}
 
           <div className="mc-form-actions">
-            <button type="submit" className="mc-btn mc-btn-primary" disabled={!canUpdate || !dirty || busy !== null} data-testid="mc-record-save">
+            {canUpdate ? (
+            <button type="submit" className="mc-btn mc-btn-primary" disabled={!dirty || busy !== null} data-testid="mc-record-save">
               {busy === 'save' ? (
                 <>
                   <span className="mc-spinner" aria-hidden="true" /> {isNew ? t('records.creating') : t('records.saving')}
@@ -861,8 +1008,9 @@ function RecordForm({ info, id, can, onBack, onChanged, onCreated }: { info: Rec
                 t('records.save')
               )}
             </button>
+            ) : null}
             <button type="button" className="mc-btn" onClick={() => void leave()} disabled={busy !== null}>
-              {t('common.cancel')}
+              {canUpdate ? t('common.cancel') : t('records.back')}
             </button>
             {canDelete ? (
               <button type="button" className="mc-btn mc-btn-danger mc-push" onClick={() => void remove()} disabled={busy !== null} data-testid="mc-record-delete">

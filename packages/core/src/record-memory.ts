@@ -26,7 +26,9 @@ export type MemoryRecordAdapterOptions = {
   canRead?(c: RecordCollectionDef, row: { id: string; values: Values }, ctx: Ctx): boolean;
   /**
    * Row-level write rule (like RLS update/insert/delete policies). `row` is
-   * the stored row, or for a create the new values with `id: null`.
+   * the stored row, or for a create the new values with `id: null`. An update
+   * must pass it twice: on the stored row and on the row as it would become
+   * (like Postgres `USING` and `WITH CHECK`).
    * Default: everyone writes everything.
    */
   canWrite?(c: RecordCollectionDef, row: { id: string | null; values: Values }, ctx: Ctx, op: 'create' | 'update' | 'remove'): boolean;
@@ -194,6 +196,10 @@ export function createMemoryRecordAdapter(options: MemoryRecordAdapterOptions = 
     async update(c, id, values, ctx) {
       calls.update++;
       const row = writable(c, id, ctx, 'update');
+      // Like a database's WITH CHECK: the row as it would be after the update must pass the rule too.
+      if (!canWrite(c, { id, values: { ...row.values, ...values } }, ctx, 'update')) {
+        throw new CmsError('forbidden', `you may not change entry "${id}" of "${c.key}" this way`, { id });
+      }
       const changes = Object.entries(values).map(([path, after]) => ({
         path,
         before: (row.values[path] ?? null) as RecordValue,

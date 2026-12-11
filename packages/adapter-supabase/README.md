@@ -88,7 +88,7 @@ collections without a mapping.
 | `status` | none | `{ column, published?, draft? }`: a check that the schema's `status` block lands on this column (and values). A mismatch fails at creation. |
 | `select` | every field | Field paths read by `query` (sort fields are always read); `get` reads every field. |
 | `count` | `"exact"` | How `withTotal` counts: `"exact"` (fine up to tens of thousands of rows), `"planned"` / `"estimated"` (Postgres estimates), `false` (never). |
-| `rights(row, ctx)` | none | Per-row `{ update, remove }` for the UI (greyed-out rows). Without any `rights` hook the adapter has no `permissions` method: every readable row looks editable and the database decides on save. Provisional. |
+| `rights` | none | Per-row `{ update, remove }` for the UI (locked rows), asked once per page when the schema has `rowRights: true`: a rule `(row, ctx) => rights`, or `{ rpc?, args?, rule?, fields? }` (a database probe, a rule, or both). See "Row rights" below. Without any `rights` hook the adapter has no `permissions` method: every readable row looks editable and the database decides on save. |
 
 Other options: `onError(error, info)` (server-side log of the raw database error; default
 `console.error`), `name`.
@@ -101,6 +101,82 @@ begin new.updated_at := clock_timestamp(); return new; end $$;
 create trigger products_touch before update on public.products
   for each row execute function public.touch_updated_at();
 ```
+
+## Row rights
+
+The admin locks the rows a person may not change (a lock, no checkbox, a read-only form) when
+the schema says `"rowRights": true` and the mapping has a `rights` hook. It is a hint for the
+UI: RLS still decides every write, and a refused write is `forbidden` whatever the hint said.
+The core asks ONCE per page; each strategy below costs at most one request per page, never
+one per row. No service key is ever needed: every request runs with the user's own client.
+
+**1. A rule on the row** (no extra request when the page already holds the values):
+
+```ts
+rights: (row, ctx) => {
+  const mine = ctx.principal.roles.includes('manager') || row.values.seller === ctx.principal.id;
+  return { update: mine, remove: mine };
+},
+```
+
+`row.values` are the entry's values by field path. The rule must say what your RLS says. When
+the mapping's `select` leaves fields out of the list, the adapter reads the page's rows once
+more by id (one request), unless you say which fields the rule reads:
+`rights: { rule: (row, _answer, ctx) => …, fields: ['seller'] }` (no re-read when the list
+holds them).
+
+**2. A database probe without a rule** (the database answers, exactly): a SQL function YOU
+define, exposed by PostgREST (`rpc`), called with the page's ids, returning the ids the user may
+change (`setof <id type>` or an array) or rows `{ id, update?, remove? }` (a missing flag counts
+as true). Write it `security invoker`, or `security definer` reading `auth.uid()`, with the
+same condition as your policies:
+
+```sql
+create or replace function public.editable_products(ids uuid[])
+returns setof uuid language sql stable as $$
+  select p.id from public.products p
+  where p.id = any (ids) and public.can_edit_product(p.id)   -- your helper, the same one your RLS uses
+$$;
+grant execute on function public.editable_products (uuid[]) to authenticated;
+```
+
+```ts
+rights: { rpc: 'editable_products' },                 // args default to { ids }
+rights: { rpc: 'editable_products', args: (ids) => ({ ids }) },
+```
+
+**3. A probe plus a rule** (no new SQL when a helper exists): ONE `rpc` per page whose answer
+goes to the rule with each row, e.g. a function that already returns the caller's own profile
+id for the scope:
+
+```ts
+rights: {
+  rpc: 'current_seller_id',                           // an existing helper: (target_shop_id uuid) returns uuid
+  args: async (_ids, ctx) => ({ target_shop_id: await shopOf(ctx) }),
+  rule: (row, mySellerId, ctx) => {
+    const mine = ctx.principal.roles.includes('manager') || (mySellerId != null && row.values.seller === mySellerId);
+    return { update: mine, remove: mine };
+  },
+  fields: ['seller'],                                 // the rule reads only this: no re-read of the page
+},
+```
+
+Cost per page: the page itself, plus the one `rpc` (side by side with a re-read only when the
+list does not hold the rule's `fields`).
+
+The probe and the re-read (if any) run side by side. A probe that fails (a missing function,
+an odd answer) is logged with `onError`; the list then shows the collection's rights and RLS
+decides on save. The roles in `ctx.principal.roles` are the ones your `resolvePrincipal`
+returned: let the rule trust them only for what RLS also allows.
+
+## Bulk changes
+
+`updateEntries` / `deleteEntries` (schema `bulk` block, see docs/records.md section 7) need
+nothing more from the mapping: the core calls `update` / `remove` once per entry, each with its
+own `baseRevision`, so every entry gets the zero-row rule below and its own answer (`ok`,
+`conflict`, `forbidden`, `not_found`, `validation_failed`). Never atomic: entries written before
+a refusal stay written. At most 50 entries per call, one request (plus one read-back when it
+changed nothing) per entry.
 
 ## What it guarantees
 

@@ -87,6 +87,7 @@ const schema = defineSchema({
         pageSize: 5,
       },
       status: { field: 'online', published: true, draft: false },
+      rowRights: true,
     },
   ],
 });
@@ -115,6 +116,10 @@ const seedRows = () => ({
 });
 
 let memory: MemoryRecordAdapter;
+/** The schema the fake server runs (bulk tests swap in a variant). */
+let serverSchema: typeof schema;
+/** Roles of the signed-in person on the fake server. */
+let serverRoles: string[];
 let records: RecordAdapter;
 let serverProtocol: 'negotiate' | 'mosto-cms/1';
 /** Per-row rights for the UI (the store stays the gate either way). */
@@ -151,6 +156,8 @@ beforeEach(() => {
   calls = [];
   serverProtocol = 'negotiate';
   permissionHints = false;
+  serverSchema = schema;
+  serverRoles = [];
   makeRecords();
   const files = createMemoryAdapter({ 'content/home.json': JSON.stringify({ id: 'home', en: { title: 'Welcome' } }) });
   window.location.hash = '#forms';
@@ -162,11 +169,11 @@ beforeEach(() => {
     calls.push({ op: body.op, input: body.input, protocolHeader: headers.get(PROTOCOL_HEADER) });
     const protocol = serverProtocol === 'negotiate' ? negotiateProtocol(headers.get(PROTOCOL_HEADER)) : 'mosto-cms/1';
     const cms = createCms({
-      schema,
+      schema: serverSchema,
       adapter: files,
       protocol,
       records,
-      principal: { id: 'anna', email: 'anna@example.com', name: 'Anna', roles: [], via: 'editor-session' },
+      principal: { id: 'anna', email: 'anna@example.com', name: 'Anna', roles: serverRoles, via: 'host-session' },
       author: { name: 'Anna', email: 'anna@example.com' },
     });
     const r = await handleRequest(cms, body);
@@ -393,9 +400,15 @@ describe('list view', () => {
     expect(pill.tagName).toBe('SPAN');
     expect(byText('.mc-table tbody tr', 'Blue lamp')!.querySelector('.mc-pill')!.tagName).toBe('BUTTON');
     await openRow('Archived table');
-    expect($('.mc-record-form .mc-notice')?.textContent).toBe('You can see this item but not change it.');
+    expect($('.mc-record-form .mc-notice')?.textContent).toBe('You can see this item but not change it: it belongs to someone else, or your role does not allow changes.');
+    expect($('[data-testid=mc-record-readonly] .mc-lock')?.getAttribute('aria-label')).toBe('Read-only: you can see it but not change it');
     expect((field('Name') as HTMLInputElement).disabled).toBe(true);
     expect($('[data-testid=mc-record-delete]')).toBeNull();
+    // Actions the person cannot use are not shown: no Save, the other button goes back.
+    expect($('[data-testid=mc-record-save]')).toBeNull();
+    expect(byText('.mc-form-actions button', 'Back to the list')).toBeTruthy();
+    // The form asked for the rights of this row with the entry itself.
+    expect(opsOf('getEntry').at(-1)?.input).toMatchObject({ id: 'p-8', withPermissions: true });
   });
 });
 
@@ -621,3 +634,206 @@ describe('layout', () => {
     expect(window.location.hash).toBe('');
   });
 });
+
+describe('selection and bulk changes', () => {
+  /** The products collection with a bulk block, a preview link and roles. */
+  const bulkSchema = (patch: (c: Record<string, unknown>) => void = () => {}) => {
+    const s = structuredClone(schema) as typeof schema;
+    const c = s.collections.find((x) => x.key === 'products') as unknown as Record<string, unknown>;
+    c.bulk = { status: true, fields: [{ field: 'kind', values: ['chair', 'table'] }, { field: 'category' }], delete: true };
+    c.preview = { url: '/shop/{id}' };
+    patch(c);
+    return s;
+  };
+  const rowOf = (name: string) => byText('.mc-table tbody tr', name) as HTMLTableRowElement;
+  const boxOf = (name: string) => rowOf(name).querySelector<HTMLInputElement>('input.mc-check')!;
+  const pageBox = () => $<HTMLInputElement>('[data-testid=mc-select-page]')!;
+  const bar = () => $('[data-testid=mc-bulkbar]');
+  async function choose(select: HTMLSelectElement | null, value: string) {
+    if (!select) throw new Error('select not found');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(select, value);
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+  }
+  const dialogTitle = () => {
+    const d = $('[role=alertdialog]');
+    return d ? document.getElementById(d.getAttribute('aria-labelledby')!)?.textContent : null;
+  };
+
+  it('a checkbox per row, select every row shown, select none; no bar until something is selected', async () => {
+    serverSchema = bulkSchema();
+    await openProducts();
+    expect(bar()).toBeNull();
+    expect($$('.mc-table tbody input.mc-check')).toHaveLength(5);
+    expect(boxOf('Blue lamp').getAttribute('aria-label')).toBe('Select “Blue lamp”');
+    await click(boxOf('Blue lamp'));
+    expect(bar()?.textContent).toContain('1 selected');
+    expect(pageBox().indeterminate).toBe(true);
+    // Clicking the checkbox never opens the row.
+    expect($('.mc-record-form')).toBeNull();
+    await click(pageBox());
+    expect(bar()?.textContent).toContain('5 selected');
+    expect(pageBox().checked).toBe(true);
+    await click(byText('[data-testid=mc-bulkbar] button', 'Select none'));
+    expect(bar()).toBeNull();
+    // Only the declared actions: online/offline, Kind (chair or table only), Category, Delete.
+    await click(boxOf('Bar stool'));
+    expect($$('[data-testid=mc-bulkbar] button').map((b) => b.textContent)).toEqual(['Select none', 'Put online', 'Take offline', 'Apply', 'Apply', 'Delete']);
+    expect($$<HTMLOptionElement>('[data-testid=mc-bulk-field-kind] option').map((o) => o.textContent)).toEqual(['Set Kind…', 'Chair', 'Table']);
+    expect($$<HTMLOptionElement>('[data-testid=mc-bulk-field-category] option').map((o) => o.textContent)).toEqual(['Set Category…', 'None', 'Lighting', 'Seating', 'Tables']);
+  });
+
+  it('puts the selection offline after a confirmation that states how many; one call with each revision', async () => {
+    serverSchema = bulkSchema();
+    await openProducts();
+    await click(boxOf('Blue lamp'));
+    await click(boxOf('Floor lamp'));
+    await click($('[data-testid=mc-bulk-offline]'));
+    expect(dialogTitle()).toBe('Take 2 items offline?');
+    expect($('[role=alertdialog] .mc-dialog-body')?.textContent).toContain('Each item is saved on its own');
+    await key($('[role=alertdialog]'), 'Escape');
+    expect(opsOf('updateEntries')).toHaveLength(0);
+    await click($('[data-testid=mc-bulk-offline]'));
+    await click($('[data-testid=mc-dialog-confirm]'));
+    const call = opsOf('updateEntries')[0]!.input!;
+    const rev = (id: string) => memory.rows('products').find((r) => r.id === id)!.revision;
+    expect(call).toMatchObject({ collection: 'products', values: { online: false } });
+    expect((call.items as Array<{ id: string }>).map((i) => i.id).sort()).toEqual(['p-1', 'p-6']);
+    expect((call.items as Array<{ baseRevision: string }>).every((i) => typeof i.baseRevision === 'string')).toBe(true);
+    expect(memory.rows('products').filter((r) => r.values.online === false).map((r) => r.id).sort()).toEqual(['p-1', 'p-2', 'p-6']);
+    expect(rev('p-1')).not.toBe((call.items as Array<{ id: string; baseRevision: string }>).find((i) => i.id === 'p-1')!.baseRevision);
+    expect($('.mc-toast')?.textContent).toBe('2 items changed.');
+    expect(rowOf('Blue lamp').querySelector('.mc-pill')?.textContent).toBe('Offline');
+    expect(bar()).toBeNull(); // nothing failed: nothing stays selected
+  });
+
+  it('a partial failure lists each row that was not changed, with the reason, and retries only those', async () => {
+    serverSchema = bulkSchema();
+    await openProducts();
+    await click(pageBox()); // Archived table (refused by the store), Bar stool, Blue lamp, Desk lamp, Floor lamp
+    // Someone else changes Bar stool after the list was read: its revision in the batch is stale.
+    await memory.update(validateProducts(), 'p-4', { stock: 9 }, { principal: { id: 'x', email: '', name: '', roles: [], access: { write: true, actor: 'human' }, via: 'host-session' } });
+    await click($('[data-testid=mc-bulk-online]'));
+    expect(dialogTitle()).toBe('Put 5 items online?');
+    await click($('[data-testid=mc-dialog-confirm]'));
+    const report = $('[data-testid=mc-bulk-report]')!;
+    expect(report.getAttribute('role')).toBe('alert');
+    expect(report.textContent).toContain('3 of 5 done. These were not changed:');
+    expect($$('[data-testid=mc-bulk-report] li').map((li) => li.textContent)).toEqual([
+      'Archived table: you are not allowed to change it',
+      'Bar stool: someone else changed it meanwhile',
+    ]);
+    expect($('.mc-toast')).toBeNull(); // a partial result is never announced as done
+    expect(memory.rows('products').find((r) => r.id === 'p-8')!.values.online).toBe(true); // refused: untouched
+    expect(bar()?.textContent).toContain('2 selected'); // the failed ones stay selected
+    await click($('[data-testid=mc-bulk-retry]'));
+    expect(dialogTitle()).toBe('Put 2 items online?');
+    await click($('[data-testid=mc-dialog-confirm]'));
+    const retry = opsOf('updateEntries').at(-1)!.input!;
+    expect((retry.items as Array<{ id: string }>).map((i) => i.id).sort()).toEqual(['p-4', 'p-8']);
+    // The retry carries the fresh revision of Bar stool, so only the store's refusal is left.
+    expect($$('[data-testid=mc-bulk-report] li').map((li) => li.textContent)).toEqual(['Archived table: you are not allowed to change it']);
+    expect($('[data-testid=mc-bulk-report]')?.textContent).toContain('1 of 2 done.');
+  });
+
+  it('sets a select value and reassigns a relation on the selection', async () => {
+    serverSchema = bulkSchema();
+    await openProducts();
+    await click(boxOf('Blue lamp'));
+    await click(boxOf('Desk lamp'));
+    await choose($('[data-testid=mc-bulk-field-kind]'), 'table');
+    await click($('[data-testid=mc-bulk-apply-kind]'));
+    expect(dialogTitle()).toBe('Set Kind to “Table” on 2 items?');
+    await click($('[data-testid=mc-dialog-confirm]'));
+    expect(memory.rows('products').filter((r) => ['p-1', 'p-2'].includes(r.id)).map((r) => r.values.kind)).toEqual(['table', 'table']);
+    await click(boxOf('Blue lamp'));
+    await choose($('[data-testid=mc-bulk-field-category]'), 'c-3');
+    await click($('[data-testid=mc-bulk-apply-category]'));
+    expect(dialogTitle()).toBe('Set Category to “Tables” on 1 item?');
+    await click($('[data-testid=mc-dialog-confirm]'));
+    expect(opsOf('updateEntries').at(-1)?.input).toMatchObject({ values: { category: 'c-3' } });
+    expect(memory.rows('products').find((r) => r.id === 'p-1')!.values.category).toBe('c-3');
+    expect($('.mc-toast')?.textContent).toBe('1 item changed.');
+  });
+
+  it('deletes the selection after a confirmation; refused rows stay and are listed', async () => {
+    serverSchema = bulkSchema();
+    await openProducts();
+    await click(boxOf('Archived table'));
+    await click(boxOf('Floor lamp'));
+    await click($('[data-testid=mc-bulk-delete]'));
+    expect(dialogTitle()).toBe('Delete 2 items?');
+    expect($('[data-testid=mc-dialog-confirm]')?.className).toContain('mc-btn-solid-danger');
+    await click($('[data-testid=mc-dialog-confirm]'));
+    expect(opsOf('deleteEntries')[0]?.input).toMatchObject({ collection: 'products' });
+    expect(memory.rows('products').some((r) => r.id === 'p-6')).toBe(false);
+    expect(memory.rows('products').some((r) => r.id === 'p-8')).toBe(true);
+    expect($$('[data-testid=mc-bulk-report] li').map((li) => li.textContent)).toEqual(['Archived table: you are not allowed to delete it']);
+    expect($('[data-testid=mc-bulk-report]')?.textContent).toContain('1 of 2 deleted.');
+  });
+
+  it('with per-row rights, rows the person cannot edit show a lock and cannot be selected', async () => {
+    serverSchema = bulkSchema();
+    permissionHints = true;
+    makeRecords();
+    await openProducts();
+    const locked = rowOf('Archived table');
+    expect(locked.getAttribute('data-locked')).toBe('true');
+    expect(locked.querySelector('.mc-lock')?.getAttribute('aria-label')).toBe('Read-only: you can see it but not change it');
+    expect(boxOf('Archived table').disabled).toBe(true);
+    expect(boxOf('Blue lamp').disabled).toBe(false);
+    expect(rowOf('Blue lamp').querySelector('.mc-lock')).toBeNull();
+    await click(pageBox());
+    expect(bar()?.textContent).toContain('4 selected'); // the locked row is left out
+    expect(opsOf('queryEntries').filter((c) => c.input?.collection === 'products').every((c) => c.input?.withPermissions === true)).toBe(true);
+  });
+
+  it('roles decide the actions: no delete role, no Delete; no write role, no bar and no checkboxes', async () => {
+    serverSchema = bulkSchema((c) => (c.roles = { write: ['editor', 'contributor'], delete: ['editor'] }));
+    serverRoles = ['contributor'];
+    await openProducts();
+    await click(boxOf('Blue lamp'));
+    expect($('[data-testid=mc-bulk-delete]')).toBeNull();
+    expect($('[data-testid=mc-bulk-online]')).toBeTruthy();
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    serverRoles = ['viewer'];
+    await openProducts();
+    expect($$('.mc-table input.mc-check')).toHaveLength(0);
+    expect($('[data-testid=mc-record-new]')).toBeNull();
+  });
+
+  it('links each online row to its page on the site; offline rows have no link', async () => {
+    serverSchema = bulkSchema();
+    await openProducts();
+    const link = rowOf('Blue lamp').querySelector<HTMLAnchorElement>('.mc-view-link')!;
+    expect(link.getAttribute('href')).toBe('/shop/p-1');
+    expect(link.getAttribute('target')).toBe('_blank');
+    expect(link.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(link.getAttribute('aria-label')).toBe('View “Blue lamp” on the site (opens a new tab)');
+    expect(rowOf('Desk lamp').querySelector('.mc-view-link')).toBeNull();
+    await openRow('Blue lamp');
+    expect($('[data-testid=mc-record-preview]')?.getAttribute('href')).toBe('/shop/p-1');
+  });
+
+  it('speaks Italian', async () => {
+    serverSchema = bulkSchema();
+    await act(async () => root.render(<MostoAdmin language="it" editor={editor} />));
+    await flush();
+    await click($('[data-testid=mc-nav-records-products]'));
+    await click(boxOf('Blue lamp'));
+    expect(boxOf('Blue lamp').getAttribute('aria-label')).toBe('Seleziona “Blue lamp”');
+    expect(bar()?.textContent).toContain('1 selezionato');
+    expect(byText('[data-testid=mc-bulkbar] button', 'Metti online')).toBeTruthy();
+    await click($('[data-testid=mc-bulk-delete]'));
+    expect(dialogTitle()).toBe('Eliminare 1 elemento?');
+    await click($('[data-testid=mc-dialog-confirm]'));
+    expect($('.mc-toast')?.textContent).toBe('1 elemento eliminato.');
+  });
+});
+
+function validateProducts() {
+  return schema.collections.find((c) => c.key === 'products') as unknown as Parameters<RecordAdapter['update']>[0];
+}

@@ -1,5 +1,16 @@
 # @mosto-cms/core
 
+## Unreleased
+
+### Patch Changes
+
+- Roles, per-row rights and bulk changes for record collections: schema `rowRights`, `bulk`,
+  `preview`; `getEntry` with `withPermissions`; operations `updateEntries` / `deleteEntries`
+  (1-50 items, per entry, never atomic, one result per entry, one revalidation per call);
+  capabilities `bulkUpdate` / `bulkDelete`; `RecordAdapter.permissions(c, ids, ctx, entries)`;
+  the memory adapter checks the updated row too; contract cases for rights and bulk.
+  See docs/records.md section 7.
+
 ## 0.1.0-alpha.5
 
 ### Patch Changes

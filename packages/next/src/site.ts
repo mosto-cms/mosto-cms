@@ -47,7 +47,11 @@ export type HostPrincipal = {
   email: string;
   /** Commit author name. Default: the email. */
   name?: string;
-  /** The host's roles for this person, e.g. `['manager']`. Informational in this version. */
+  /**
+   * The host's roles for this person, e.g. `['manager']` or `['agent']`. Matched
+   * against each record collection's `roles` block (read, write, delete): the
+   * core refuses what they do not allow before any adapter call.
+   */
   roles?: string[];
   /** What this person may do. Default: write everything, as a human. */
   access?: { write?: boolean; collections?: string[]; actor?: 'human' | 'ai' };

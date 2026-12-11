@@ -1,5 +1,14 @@
 # @mosto-cms/admin
 
+## Unreleased
+
+### Patch Changes
+
+- Selection and bulk changes on record lists: checkbox column, select every row shown, the
+  bulk bar with the schema's actions (online/offline, set a field, delete), a confirmation with
+  the count, a per-row report with reasons and "retry the ones that failed"; locked read-only
+  rows and forms from the row rights; a "view on the site" link (`preview`).
+
 ## 0.1.0-alpha.5
 
 ### Patch Changes

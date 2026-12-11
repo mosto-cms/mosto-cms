@@ -76,6 +76,9 @@ export const recordsSchema = defineSchema({
       },
       status: { field: 'online', published: true, draft: false },
       roles: { read: ['editor', 'contributor'], write: ['editor', 'contributor'], delete: ['editor'] },
+      rowRights: true,
+      bulk: { status: true, fields: [{ field: 'state', values: ['reserved', 'sold'] }, { field: 'supplier' }], delete: true },
+      preview: { url: '/shop/{id}' },
     },
   ],
 }) satisfies MostoCmsSchema;

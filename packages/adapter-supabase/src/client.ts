@@ -65,6 +65,8 @@ export interface PostgrestQueryLike {
 /** The client as the adapter calls it. */
 export interface PostgrestClientLike {
   from(relation: string): PostgrestQueryLike;
+  /** A database function exposed by PostgREST (only for a `rights` probe). */
+  rpc?(fn: string, args?: Record<string, unknown>): { then: Then };
 }
 
 /* ------------------------- what the host passes ------------------------- */
@@ -85,4 +87,6 @@ export interface SupabaseLike {
     update(values: never): unknown;
     delete(): unknown;
   };
+  /** Only needed by a `rights` probe (`{ rpc }`). */
+  rpc?(fn: never, args?: never): unknown;
 }

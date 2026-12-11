@@ -16,7 +16,7 @@ and the protocol are the same for every store; the adapter only talks to the sto
 | | File collection | Record collection |
 |---|---|---|
 | Where entries live | a JSON file in the repo | the host's store (a table), via a `RecordAdapter` |
-| Saving | the editor's changes, all at once, in one commit (`publish`) | one entry at a time (`createEntry`, `updateEntry`, `deleteEntry`) |
+| Saving | the editor's changes, all at once, in one commit (`publish`) | one entry at a time (`createEntry`, `updateEntry`, `deleteEntry`), or a selection entry by entry (`updateEntries`, `deleteEntries`) |
 | Concurrency | `before` values, file revisions | the entry's `revision` (`baseRevision`) |
 | Field kinds | text, multiline, image, video, url, list, imageList | the same, plus number, boolean, select, date, relation |
 | Lists | every entry (`listEntries`) | search, filters, sort, cursor pages (`queryEntries`) |
@@ -88,7 +88,10 @@ add and change products, not delete them).
         "pageSize": 25
       },
       "status": { "field": "state", "published": "live", "draft": "draft" },
-      "roles": { "read": ["editor", "contributor"], "write": ["editor", "contributor"], "delete": ["editor"] }
+      "roles": { "read": ["editor", "contributor"], "write": ["editor", "contributor"], "delete": ["editor"] },
+      "rowRights": true,
+      "bulk": { "status": true, "fields": [{ "field": "state", "values": ["retired"] }, { "field": "supplier" }], "delete": true },
+      "preview": { "url": "/shop/{id}" }
     },
     {
       "key": "suppliers",
@@ -102,8 +105,8 @@ add and change products, not delete them).
 }
 ```
 
-The schema says what can be edited and how it looks. Nothing in it says where products are
-stored: table names, columns, buckets and keys belong to the adapter configuration in the
+`rowRights`, `bulk` and `preview` are explained in section 7. The schema says what can be
+edited and how it looks. Nothing in it says where products are stored: table names, columns, buckets and keys belong to the adapter configuration in the
 host's code, never to the schema.
 
 ### 1.2 The host configuration (`mosto-cms.config.ts`)
@@ -207,7 +210,9 @@ The answer has the new `revision` and the saved entry. If someone saved `p-212` 
 - **Queries** reach the adapter already checked: only declared filters and sort fields, values
   of the right type, the default sort applied, `limit` between 1 and 200.
 - **Revalidation.** After each successful write, the host's `revalidate` hook gets
-  `{ op, collection, ids }`. A failing hook never turns a saved write into an error.
+  `{ op, collection, ids }`; once per bulk call, with only the ids that were written. A failing
+  hook never turns a saved write into an error.
+- **Bulk changes are per entry** (section 7): never atomic, one honest result per entry.
 - **Version negotiation.** `mosto-cms/1` clients never see record collections.
 
 ---
@@ -224,7 +229,7 @@ interface RecordAdapter {
   create(c, values: Values, ctx): Promise<{ id: string; revision: string }>;
   update(c, id, values: Values, ctx & { baseRevision? }): Promise<{ revision: string }>;
   remove(c, id, ctx & { baseRevision? }): Promise<void>;
-  permissions?(c, ids, ctx): Promise<Record<string, { update: boolean; remove: boolean }>>;   // for the UI
+  permissions?(c, ids, ctx, entries?): Promise<Record<string, { update: boolean; remove: boolean }>>;   // for the UI, once per page
   history?(c, id, ctx & { limit }): Promise<RecordHistoryEntry[]>;                            // an audit trail
 }
 ```
@@ -261,6 +266,15 @@ the incoming request when there is one.
 8. **Errors.** Throw `CmsError` with `forbidden`, `conflict`, `not_found`, `validation_failed`
    (a store constraint, with `details.issues` when you can map it to a field) or
    `unsupported`. Anything else becomes `internal`.
+9. **Row rights (optional).** `permissions(c, ids, ctx, entries)` says what the caller may do
+   on each id, with the SAME rule as the store (an id you leave out gets no rights). The core
+   calls it at most once per page (only for collections with `rowRights: true`); `entries` are
+   the entries it just read, so a rule on row values needs no second read. Keep it to one
+   round trip per call, never one per row. A hint for the UI: writes are still checked by the
+   store.
+
+Bulk changes need nothing more from an adapter: the core runs `update` / `remove` once per
+entry and turns each answer into that entry's result.
 
 **Test it with the contract suite** (fake data, no network of its own):
 
@@ -312,6 +326,10 @@ are for any other client.
 - `status`: one online/offline toggle that writes `status.published` or `status.draft` to
   `status.field`.
 - `readOnly` fields: show them, never send them.
+- Bulk (when `capabilities.bulkUpdate` / `bulkDelete`): a selection of entries, the actions of
+  the `bulk` block, a confirmation that says how many, then `updateEntries` / `deleteEntries`
+  with each entry's `revision` as `baseRevision`, in calls of at most 50. Show every
+  `ok: false` result with its reason; never report a partial result as done.
 
 ---
 
@@ -403,4 +421,80 @@ the PostgREST query grammar and mimics RLS) and `fakeContractSetup()` for
 `runRecordAdapterContract`. The fake is not PostgREST: before going live, run the package's
 `test/integration.test.ts` against a test project prepared with `test/integration.sql` (two
 test users, no service key).
+
+---
+
+## 7. Roles, row rights and bulk changes
+
+### 7.1 Who may do what
+
+Three layers, in this order, each one narrower:
+
+1. **The host decides who the caller is.** Its `auth.resolvePrincipal(request)` (see
+   [`auth.md`](auth.md)) returns the person and the host's own role names, for example
+   `roles: ["manager"]` for an owner or `roles: ["agent"]` for someone who manages only their
+   own listings. A connector key or the CMS's own editor login has no roles.
+2. **The core applies the schema's `roles`** (`read`, `write`, `delete`, each a list of role
+   names; a missing list means no restriction) BEFORE any adapter call: a collection the
+   caller may not read is not even listed, a write or delete the role does not allow is
+   `forbidden` (`details.reason: "role"`). AI callers never delete.
+3. **The store decides row by row** (row-level security): an agent may change only rows
+   assigned to them. A refused write is `forbidden` / `conflict` / `not_found`, never saved.
+
+| Caller | Collection with `roles: { read: [manager, agent], write: [manager, agent], delete: [manager] }` |
+|---|---|
+| host session, `roles: ["manager"]` | reads, writes, deletes (the store decides each row) |
+| host session, `roles: ["agent"]` | reads, writes (the store keeps them to their rows), no delete |
+| signed-in with no role, connector key | not listed, every operation `forbidden` |
+| AI on behalf of a manager | reads, writes with `baseRevision`, never deletes |
+| signed out | `unauthorized` at the transport, before the core |
+
+### 7.2 Row rights in the UI (`rowRights`)
+
+With `"rowRights": true`, `queryEntries` / `getEntry` called with `withPermissions: true`
+return each entry's `can: { update, remove }`, from the adapter's `permissions` hook (one call
+per page) narrowed by the collection rights. The admin locks rows the person may not change
+(a lock, no checkbox, a read-only form). Without `rowRights`, every entry shows the collection
+rights and the store decides on save; no extra call. If the hook fails, the list falls back to
+the collection rights (logged): rights are a hint, never the gate.
+
+### 7.3 Bulk changes (`bulk`, `updateEntries`, `deleteEntries`)
+
+```jsonc
+"bulk": {
+  "status": true,                                          // put online / take offline
+  "fields": [
+    { "field": "state", "values": ["retired"] },           // a select, only these values
+    { "field": "supplier" }                                // a relation: reassign
+  ],
+  "delete": true                                           // still needs the delete role
+}
+```
+
+```ts
+await cms.updateEntries({
+  collection: 'products',
+  items: [{ id: 'p1', baseRevision: '2026-03-01T10:00:00.123456+00:00' }, { id: 'p2', baseRevision: '…' }],
+  values: { state: 'retired' },
+});
+// → { results: [{ id: 'p1', ok: true, revision: '…' }, { id: 'p2', ok: false, code: 'forbidden', message: '…' }],
+//     succeeded: 1, failed: 1 }
+```
+
+- Only declared bulk fields and values; checked once, before any write.
+- **Per entry, never atomic**: each item is written on its own with its own `baseRevision`, so
+  one stale or refused entry never blocks the others, and nothing is rolled back.
+- Each result is what the single operation would answer: `ok`, `conflict` (it moved since it
+  was read), `forbidden` (the store refused it), `not_found`, `validation_failed` with the
+  field (a store constraint). A lost session stops the batch (`unauthorized` for the rest).
+- At most **50 items** per call (`too_large`); clients send larger selections in batches.
+- One `revalidate({ op: 'updateEntries' | 'deleteEntries', collection, ids })` per call, with
+  the ids that were written.
+- AI: `deleteEntries` is always refused; `updateEntries` needs `onBehalfOf` and a
+  `baseRevision` per item.
+
+### 7.4 The preview link (`preview`)
+
+`"preview": { "url": "/shop/{id}" }` gives every entry a link to its page on the site (`{id}`
+and `{<field path>}` are replaced, URL-encoded). The admin shows it for online entries only.
 

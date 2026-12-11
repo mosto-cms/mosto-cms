@@ -217,7 +217,7 @@ describe('record operations (mosto-cms/2)', () => {
       ['suppliers', 'records'],
       ['products', 'records'],
     ]);
-    expect(d.collections[2]?.capabilities).toEqual({ query: true, create: true, update: true, delete: false, history: true, permissions: true });
+    expect(d.collections[2]?.capabilities).toEqual({ query: true, create: true, update: true, delete: false, history: true, permissions: true, bulkUpdate: true, bulkDelete: false });
     const info = cms.listEditableFields({ collection: 'products' })[0];
     expect(info).toMatchObject({ key: 'products', storage: 'records', type: 'list', titleField: '{locale}.name', status: { field: 'online' } });
     expect(info && 'list' in info ? info.list.pageSize : null).toBe(2);

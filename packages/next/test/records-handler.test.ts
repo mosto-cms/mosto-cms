@@ -28,6 +28,8 @@ const schema = {
       list: { search: ['title'], sort: { fields: ['price'], default: { field: 'price', dir: 'asc' } } },
       status: { field: 'online', published: true, draft: false },
       roles: { read: ['editor', 'contributor'], write: ['editor', 'contributor'], delete: ['editor'] },
+      rowRights: true,
+      bulk: { status: true, delete: true },
     },
     {
       key: 'notes',
@@ -124,5 +126,53 @@ describe('record collections over HTTP', () => {
     const plain = createRouteHandlers((await setup()).site);
     const res1 = await plain.GET(new Request(`${SITE}/api/mosto-cms`), { params: Promise.resolve({ route: [] }) });
     expect((await res1.json()).result).not.toHaveProperty('protocols');
+  });
+
+  it('bulk over HTTP: roles chosen by the host per request, per-row results, one revalidation; signed out → 401', async () => {
+    let host: HostPrincipal | null = { id: 'u-1', email: 'maria@example.com', name: 'Maria', roles: ['editor'] };
+    const events: RecordWriteEvent[] = [];
+    const records = createMemoryRecordAdapter({
+      rows: {
+        items: [
+          { id: 'l1', values: { title: 'Desk lamp', price: 300, online: true, owner: 'u-7' } },
+          { id: 'l2', values: { title: 'Floor lamp', price: 120, online: true, owner: 'u-1' } },
+        ],
+      },
+      // Like row-level security: an editor writes every row, a contributor only their own.
+      canWrite: (_c, row, ctx) => ctx.principal.roles.includes('editor') || row.values.owner === ctx.principal.id,
+    });
+    const ctx = await setup({ schema, auth: { resolvePrincipal: () => host }, records: { adapter: records, revalidate: (e) => void events.push(e) } });
+    const h = createRouteHandlers(ctx.site);
+    const before = { ...records.calls };
+
+    const asEditor = await run(h, call({ op: 'queryEntries', input: { collection: 'items', withPermissions: true } }, V2));
+    expect(asEditor.body.result.entries.map((e: { id: string; can: unknown }) => [e.id, e.can])).toEqual([
+      ['l2', { update: true, remove: true }],
+      ['l1', { update: true, remove: true }],
+    ]);
+    host = contributor; // the same site, another person: the host's resolver decides the roles
+    const asContributor = await run(h, call({ op: 'queryEntries', input: { collection: 'items', withPermissions: true } }, V2));
+    expect(asContributor.body.result.entries.map((e: { id: string; can: unknown }) => [e.id, e.can])).toEqual([
+      ['l2', { update: false, remove: false }],
+      ['l1', { update: true, remove: false }],
+    ]);
+    const bulk = await run(h, call({ op: 'updateEntries', input: { collection: 'items', items: [{ id: 'l1' }, { id: 'l2' }], values: { online: false } } }, V2));
+    expect(bulk.status).toBe(200);
+    expect(bulk.body.result.results.map((r: { id: string; ok: boolean; code?: string }) => [r.id, r.ok ? 'ok' : r.code])).toEqual([
+      ['l1', 'ok'],
+      ['l2', 'forbidden'],
+    ]);
+    expect(events).toEqual([{ op: 'updateEntries', collection: 'items', ids: ['l1'] }]);
+    const del = await run(h, call({ op: 'deleteEntries', input: { collection: 'items', items: [{ id: 'l1' }] } }, V2));
+    expect(del.status).toBe(403); // the contributor role may not delete
+
+    host = null; // signed out
+    const calls = { ...records.calls };
+    for (const op of ['queryEntries', 'updateEntries', 'deleteEntries']) {
+      const r = await run(h, call({ op, input: { collection: 'items', items: [{ id: 'l1' }], values: { online: true } } }, V2));
+      expect(r.status).toBe(401);
+    }
+    expect(records.calls).toEqual(calls);
+    expect(records.calls.remove).toBe(before.remove);
   });
 });

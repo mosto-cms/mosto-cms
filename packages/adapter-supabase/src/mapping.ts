@@ -35,6 +35,32 @@ export type RelationMapping = {
   scope?: (ctx: Ctx) => MaybePromise<Record<string, ScopeValue>>;
 };
 
+/** A row of the page, as the rights rule sees it: id and field values (keyed by field path). */
+export type RightsRow = { id: string; values: Values };
+
+/** Rights of one row from its values (and, with a probe, the probe's answer). */
+export type RightsRule = (row: RightsRow, ctx: Ctx) => MaybePromise<RecordRights>;
+
+/**
+ * Rights from the database and/or a rule, at most one request each per page:
+ * - `rpc` alone: ask the database ONCE per page, through PostgREST `rpc` with
+ *   the user's own client (a function the HOST defines): it gets the page's
+ *   ids (`args`, default `{ ids }`) and returns the ids the user may change
+ *   (`setof id`, an array) or rows `{ id, update?, remove? }` (missing flags
+ *   count as true);
+ * - `rpc` + `rule`: the answer (any JSON, e.g. the caller's own profile id)
+ *   is passed to `rule` with each row of the page;
+ * - `rule` alone: the same as a plain rule function, with `fields`.
+ * `fields`: the field paths the rule reads (default: every field). When the
+ * page already holds them (the mapping's `select`), the rows are not read again.
+ */
+export type RightsProbe = {
+  rpc?: string;
+  args?: (ids: string[], ctx: Ctx) => MaybePromise<Record<string, unknown>>;
+  rule?: (row: RightsRow, answer: unknown, ctx: Ctx) => MaybePromise<RecordRights>;
+  fields?: string[];
+};
+
 /** How one record collection maps onto a table. Every name is a plain column name. */
 export type SupabaseCollectionMapping = {
   /** Table (or auto-updatable view). */
@@ -78,11 +104,14 @@ export type SupabaseCollectionMapping = {
    */
   count?: 'exact' | 'planned' | 'estimated' | false;
   /**
-   * Per-row rights for the editor UI (greyed-out rows). Without it every
-   * readable row is shown as editable and the database decides on save.
-   * Provisional: richer row permissions come with a later phase.
+   * Per-row rights for the editor UI (read-only rows), asked once per page
+   * when the schema opts in (`rowRights: true`). A rule on the row's values
+   * (no extra request when the page already holds them) or a database probe
+   * (`{ rpc, args?, rule? }`, one request per page). Without it every readable
+   * row is shown as editable. A UI hint only: row-level security still
+   * decides every write. See the README, "Row rights".
    */
-  rights?: (row: { id: string; values: Values }, ctx: Ctx) => MaybePromise<RecordRights>;
+  rights?: RightsRule | RightsProbe;
 };
 
 /** A mapping checked against the schema, with every default applied. */
@@ -100,7 +129,12 @@ export type ResolvedMapping = {
   /** Fields read by `query`. */
   listFields: FieldDef[];
   count: 'exact' | 'planned' | 'estimated' | false;
-  rights: SupabaseCollectionMapping['rights'] | null;
+  /** The rights hook, normalized: a rule, a probe, or both; the fields the rule reads. */
+  rights: {
+    rule: ((row: RightsRow, ctx: Ctx, answer: unknown) => MaybePromise<RecordRights>) | null;
+    probe: { rpc: string; args?: RightsProbe['args'] } | null;
+    fields: string[] | null;
+  } | null;
   /** A relation target derived from `relations`: reads only. */
   readOnly: boolean;
 };
@@ -134,7 +168,7 @@ function resolveOne(c: RecordCollectionDef, m: SupabaseCollectionMapping, where:
   const id = ident(m.id ?? 'id', `${where}.id`);
   const revision = ident(m.revision ?? 'updated_at', `${where}.revision`);
   if (m.scope !== undefined && typeof m.scope !== 'function') throw new MappingError(`${where}.scope must be a function (ctx) => ({ column: value })`);
-  if (m.rights !== undefined && typeof m.rights !== 'function') throw new MappingError(`${where}.rights must be a function`);
+  const rights = resolveRights(m.rights, `${where}.rights`, new Set(c.fields.map((f) => f.path)));
   if (m.defaults !== undefined && (m.defaults === null || (typeof m.defaults !== 'object' && typeof m.defaults !== 'function'))) {
     throw new MappingError(`${where}.defaults must be an object or a function`);
   }
@@ -218,8 +252,30 @@ function resolveOne(c: RecordCollectionDef, m: SupabaseCollectionMapping, where:
     defaults: m.defaults ?? null,
     listFields,
     count: m.count ?? 'exact',
-    rights: m.rights ?? null,
+    rights,
     readOnly: false,
+  };
+}
+
+function resolveRights(r: SupabaseCollectionMapping['rights'], where: string, declared: ReadonlySet<string>): ResolvedMapping['rights'] {
+  if (r === undefined) return null;
+  if (typeof r === 'function') return { rule: (row, ctx) => r(row, ctx), probe: null, fields: null };
+  if (r == null || typeof r !== 'object' || Array.isArray(r)) throw new MappingError(`${where} must be a function (row, ctx) => rights, or { rpc?, args?, rule?, fields? }`);
+  for (const k of Object.keys(r)) if (k !== 'rpc' && k !== 'args' && k !== 'rule' && k !== 'fields') throw new MappingError(`${where}.${k} is not an option (rpc, args, rule, fields)`);
+  if (r.rpc === undefined && r.rule === undefined) throw new MappingError(`${where} needs rpc, rule, or both`);
+  const fn = r.rpc === undefined ? null : ident(r.rpc, `${where}.rpc`);
+  if (r.args !== undefined && typeof r.args !== 'function') throw new MappingError(`${where}.args must be a function (ids, ctx) => ({ name: value })`);
+  if (r.args !== undefined && !fn) throw new MappingError(`${where}.args needs rpc`);
+  if (r.rule !== undefined && typeof r.rule !== 'function') throw new MappingError(`${where}.rule must be a function (row, answer, ctx) => rights`);
+  if (r.fields !== undefined) {
+    if (!Array.isArray(r.fields) || !r.rule) throw new MappingError(`${where}.fields must be a list of field paths, with a rule`);
+    for (const p of r.fields) if (!declared.has(p)) throw new MappingError(`${where}.fields: "${String(p)}" is not a field of this collection`);
+  }
+  const rule = r.rule;
+  return {
+    rule: rule ? (row, ctx, answer) => rule(row, answer, ctx) : null,
+    probe: fn ? { rpc: fn, ...(r.args ? { args: r.args } : {}) } : null,
+    fields: r.fields ? [...r.fields] : null,
   };
 }
 

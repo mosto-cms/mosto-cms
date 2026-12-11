@@ -565,8 +565,82 @@ export function createSupabaseRecordAdapter(options: SupabaseRecordAdapterOption
     },
   };
 
+  /** The rows a rights rule needs: the page the core already holds, else one select by id. */
+  async function rightsRows(
+    m: ResolvedMapping,
+    ids: string[],
+    entries: readonly RecordEntry[] | undefined,
+    ctx: Ctx,
+    client: PostgrestClientLike,
+  ): Promise<RecordEntry[]> {
+    const byId = new Map((entries ?? []).map((e) => [e.id, e]));
+    const needed = m.rights?.fields ?? m.fields.map((f) => f.path);
+    const complete = ids.every((id) => {
+      const e = byId.get(id);
+      return e != null && needed.every((p) => Object.prototype.hasOwnProperty.call(e.values, p));
+    });
+    if (complete) return ids.map((id) => byId.get(id) as RecordEntry);
+    const scope = await scopeOf(m, ctx, 'permissions');
+    const out: RecordEntry[] = [];
+    for (let i = 0; i < ids.length; i += 100) {
+      const chunk = ids.slice(i, i + 100);
+      const b = applyIn(applyScope(client.from(m.table).select(columnsOf(m, m.fields)), scope), m.id, chunk);
+      const res = await run(b, 'permissions', m);
+      if (res.error) throw storeError(res.error, res.status, 'permissions', m);
+      for (const row of rowsOf(res, 'permissions', m)) out.push(toEntry(m, row, m.fields, 'permissions'));
+    }
+    return out;
+  }
+
+  /** One `rpc` call with the user's own client: the probe's answer. */
+  async function probe(m: ResolvedMapping, p: NonNullable<NonNullable<ResolvedMapping['rights']>['probe']>, ids: string[], ctx: Ctx, client: PostgrestClientLike): Promise<unknown> {
+    if (typeof client.rpc !== 'function') {
+      report(new Error('the client has no rpc(): a rights probe needs a Supabase client'), { op: 'permissions', collection: m.key, returned: 'internal' });
+      throw new CmsError('internal', 'the record adapter is misconfigured');
+    }
+    let args: unknown = { ids };
+    if (p.args) {
+      try {
+        args = await p.args(ids, ctx);
+      } catch (err) {
+        if (isCmsError(err)) throw err;
+        report(err, { op: 'permissions', collection: m.key, returned: 'internal' });
+        throw new CmsError('internal', 'could not prepare the rights check');
+      }
+    }
+    if (args == null || typeof args !== 'object' || Array.isArray(args)) {
+      report(new Error('rights.args() must return an object of named arguments'), { op: 'permissions', collection: m.key, returned: 'internal' });
+      throw new CmsError('internal', 'the record adapter is misconfigured');
+    }
+    const res = await run(client.rpc(p.rpc, args as Record<string, unknown>), 'permissions', m);
+    if (res.error) throw storeError(res.error, res.status, 'permissions', m);
+    return res.data;
+  }
+
+  /** A probe's answer with no rule: the ids the user may change, or rows `{ id, update?, remove? }`. */
+  function rightsFromAnswer(m: ResolvedMapping, answer: unknown, ids: string[]): Record<string, RecordRights> {
+    const out: Record<string, RecordRights> = {};
+    const wanted = new Set(ids);
+    const list = Array.isArray(answer) ? answer : answer == null ? [] : null;
+    if (!list) {
+      report(new Error('the rights function must return a list of ids or of { id, update?, remove? } rows'), { op: 'permissions', collection: m.key, returned: 'internal' });
+      throw new CmsError('internal', 'the rights check gave an unexpected answer');
+    }
+    for (const item of list) {
+      if (typeof item === 'string' || typeof item === 'number') {
+        if (wanted.has(String(item))) out[String(item)] = { update: true, remove: true };
+      } else if (item != null && typeof item === 'object') {
+        const r = item as { id?: unknown; update?: unknown; remove?: unknown };
+        const id = typeof r.id === 'string' || typeof r.id === 'number' ? String(r.id) : null;
+        if (id && wanted.has(id)) out[id] = { update: r.update !== false, remove: r.remove !== false };
+      }
+    }
+    for (const id of ids) out[id] ??= { update: false, remove: false };
+    return out;
+  }
+
   if (anyRights) {
-    adapter.permissions = async (c, ids, ctx) => {
+    adapter.permissions = async (c, ids, ctx, entries) => {
       const m = mappingOf(c);
       const out: Record<string, RecordRights> = {};
       if (ids.length === 0) return out;
@@ -579,18 +653,24 @@ export function createSupabaseRecordAdapter(options: SupabaseRecordAdapterOption
         for (const id of ids) out[id] = { update: true, remove: true };
         return out;
       }
+      const { rule, probe: p } = m.rights;
       const client = await clientFor(ctx, 'permissions', m);
-      const scope = await scopeOf(m, ctx, 'permissions');
-      for (let i = 0; i < ids.length; i += 100) {
-        const chunk = ids.slice(i, i + 100);
-        const b = applyIn(applyScope(client.from(m.table).select(columnsOf(m, m.fields)), scope), m.id, chunk);
-        const res = await run(b, 'permissions', m);
-        if (res.error) throw storeError(res.error, res.status, 'permissions', m);
-        for (const row of rowsOf(res, 'permissions', m)) {
-          const entry = toEntry(m, row, m.fields, 'permissions');
-          const r = await m.rights({ id: entry.id, values: entry.values }, ctx);
-          out[entry.id] = { update: Boolean(r?.update), remove: Boolean(r?.remove) };
+      // At most one request each, side by side: the probe, and the rows if the page does not hold them.
+      const [answer, rows] = await Promise.all([
+        p ? probe(m, p, ids, ctx, client) : Promise.resolve(undefined),
+        rule ? rightsRows(m, ids, entries, ctx, client) : Promise.resolve([] as RecordEntry[]),
+      ]);
+      if (!rule) return rightsFromAnswer(m, answer, ids);
+      for (const row of rows) {
+        let r: RecordRights;
+        try {
+          r = await rule({ id: row.id, values: structuredClone(row.values) }, ctx, answer);
+        } catch (err) {
+          if (isCmsError(err)) throw err;
+          report(err, { op: 'permissions', collection: m.key, returned: 'internal' });
+          throw new CmsError('internal', 'the rights rule failed');
         }
+        out[row.id] = { update: r?.update === true, remove: r?.remove === true };
       }
       return out;
     };

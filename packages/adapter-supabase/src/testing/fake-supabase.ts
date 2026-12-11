@@ -48,6 +48,11 @@ export type FakeTableDef = {
 export type FakeError = { message: string; code: string; details: string | null; hint: string | null };
 export type FakeResponse = { data: unknown; error: FakeError | null; count: number | null; status: number; statusText: string };
 export type FakeRequest = { table: string; method: 'GET' | 'POST' | 'PATCH' | 'DELETE'; params: Array<[string, string]>; body?: FakeRow };
+/**
+ * A database function callable with `rpc(name, args)` (PostgREST `POST /rpc/<name>`),
+ * run as the caller: it sees the caller's claims and every row (like `security definer`).
+ */
+export type FakeFunction = (args: Record<string, unknown>, auth: FakeAuth, db: { rows(table: string): FakeRow[] }) => unknown;
 
 class Fail extends Error {
   constructor(
@@ -356,6 +361,7 @@ export type FakeClient = {
   readonly supabaseKey: string;
   readonly headers: Record<string, string>;
   from(table: string): FakeQuery;
+  rpc(fn: string, args?: Record<string, unknown>): { then: Then };
 };
 
 export type FakeQuery = {
@@ -389,7 +395,7 @@ export type FakeFilter = {
   maybeSingle(): { then: Then };
 };
 
-export function createFakeSupabase(options: { tables: Record<string, FakeTableDef>; start?: string }): FakeSupabase {
+export function createFakeSupabase(options: { tables: Record<string, FakeTableDef>; functions?: Record<string, FakeFunction>; start?: string }): FakeSupabase {
   const tables = new Map<string, { def: FakeTableDef; rows: FakeRow[] }>();
   let clock = Date.parse(options.start ?? '2026-01-01T00:00:00Z') * 1000; // microseconds
   let serial = 0;
@@ -436,8 +442,8 @@ export function createFakeSupabase(options: { tables: Record<string, FakeTableDe
     }
   }
 
-  function execute(auth: FakeAuth, req: FakeRequest, opts: { select: string | null; count: string | null; head: boolean; mode: 'many' | 'single' | 'maybe' }): FakeResponse {
-    requests.push(structuredClone(req));
+  /** The failure queued with failNext/throwNext, if any (consumed). */
+  function takeFailure(): FakeResponse | null {
     if (nextThrow) {
       const t = nextThrow;
       nextThrow = null;
@@ -448,6 +454,13 @@ export function createFakeSupabase(options: { tables: Record<string, FakeTableDe
       nextFailure = null;
       return { data: null, error: f.error, count: null, status: f.status, statusText: 'Error' };
     }
+    return null;
+  }
+
+  function execute(auth: FakeAuth, req: FakeRequest, opts: { select: string | null; count: string | null; head: boolean; mode: 'many' | 'single' | 'maybe' }): FakeResponse {
+    requests.push(structuredClone(req));
+    const failure = takeFailure();
+    if (failure) return failure;
     const t = tables.get(req.table);
     if (!t) throw new Fail('PGRST205', `Could not find the table 'public.${req.table}' in the schema cache`, 404);
     const { def } = t;
@@ -654,6 +667,21 @@ export function createFakeSupabase(options: { tables: Record<string, FakeTableDe
             update: (values) => builder(auth, req('PATCH', values), null, null, false),
             delete: () => builder(auth, req('DELETE'), null, null, false),
           };
+        },
+        rpc(fn, args = {}) {
+          const run = (): Promise<FakeResponse> =>
+            Promise.resolve().then(() => {
+              requests.push({ table: `rpc/${fn}`, method: 'POST', params: [], body: structuredClone(args) });
+              const failure = takeFailure();
+              if (failure) return failure;
+              const f = options.functions?.[fn];
+              if (!f) {
+                return { data: null, error: { code: 'PGRST202', message: `Could not find the function public.${fn} in the schema cache`, details: null, hint: null }, count: null, status: 404, statusText: 'Not Found' };
+              }
+              const data = f(structuredClone(args), auth, { rows: (t) => structuredClone(tables.get(t)?.rows ?? []) });
+              return { data: data === undefined ? null : structuredClone(data), error: null, count: null, status: 200, statusText: 'OK' };
+            });
+          return { then: (onfulfilled, onrejected) => run().then(onfulfilled, onrejected) };
         },
       };
     },

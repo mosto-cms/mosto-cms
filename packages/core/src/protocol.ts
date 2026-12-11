@@ -15,7 +15,7 @@ import {
   type ProtocolVersion,
 } from './cms.js';
 import { CmsError, ERROR_HTTP_STATUS, toCmsError, type CmsErrorCode } from './errors.js';
-import type { Filter, QueryInput, Sort, Values } from './records.js';
+import type { BulkItem, Filter, QueryInput, Sort, Values } from './records.js';
 
 export type ProtocolRequest = { op: OperationName; input?: Record<string, unknown> };
 
@@ -204,7 +204,13 @@ export async function dispatch(cms: Cms, req: ProtocolRequest): Promise<unknown>
     }
     case 'getEntry': {
       const locale = optStr(i.locale, 'input.locale');
-      return cms.getEntry({ collection: str(i.collection, 'input.collection'), id: str(i.id, 'input.id'), ...(locale ? { locale } : {}) });
+      const withPermissions = optBool(i.withPermissions, 'input.withPermissions');
+      return cms.getEntry({
+        collection: str(i.collection, 'input.collection'),
+        id: str(i.id, 'input.id'),
+        ...(locale ? { locale } : {}),
+        ...(withPermissions ? { withPermissions } : {}),
+      });
     }
     case 'createEntry': {
       const locale = optStr(i.locale, 'input.locale');
@@ -233,6 +239,14 @@ export async function dispatch(cms: Cms, req: ProtocolRequest): Promise<unknown>
         ...(baseRevision !== undefined ? { baseRevision } : {}),
       });
     }
+    case 'updateEntries':
+      return cms.updateEntries({
+        collection: str(i.collection, 'input.collection'),
+        items: i.items as BulkItem[],
+        values: values(i.values, 'input.values'),
+      });
+    case 'deleteEntries':
+      return cms.deleteEntries({ collection: str(i.collection, 'input.collection'), items: i.items as BulkItem[] });
     case 'entryHistory': {
       if (i.limit !== undefined && typeof i.limit !== 'number') {
         throw new CmsError('bad_request', 'input.limit must be a number');

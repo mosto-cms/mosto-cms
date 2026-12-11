@@ -156,6 +156,40 @@ export type RecordStatusMapping = { field: string; published: StatusValue; draft
  */
 export type CollectionRoles = { read?: string[]; write?: string[]; delete?: string[] };
 
+/** Kinds a bulk action can set on many entries at once. */
+export const BULK_FIELD_KINDS: ReadonlySet<FieldKind> = new Set(['boolean', 'select', 'relation']);
+
+/** Most entries one bulk call (`updateEntries`, `deleteEntries`) may name. */
+export const MAX_BULK_ITEMS = 50;
+
+/**
+ * Changes editors may apply to a selection of entries (`updateEntries`,
+ * `deleteEntries`). Nothing is bulk-editable unless declared here. Each entry
+ * is still written on its own, with its own revision and its own permission
+ * check: a bulk call is never atomic.
+ */
+export type RecordBulkConfig = {
+  /** Offer "put online" / "take offline" on the `status` field. Needs a `status` block. */
+  status?: boolean;
+  /**
+   * Fields that may be set on a selection (boolean, select or relation).
+   * `values`: only these values may be set in bulk (e.g. `["sold"]`); default: any valid value.
+   */
+  fields?: Array<{ field: string; values?: StatusValue[]; label?: Label }>;
+  /** Offer delete on a selection. Still needs the `delete` role; AI never deletes. */
+  delete?: boolean;
+};
+
+/** A link to the entry as it appears on the public site, e.g. `/shop/{slug}`. */
+export type RecordPreviewConfig = {
+  /**
+   * A path on the site (`/…`) or an absolute `https://` URL. `{id}` and
+   * `{<field path>}` are replaced with the entry's (URL-encoded) values; an
+   * entry with an empty placeholder value has no link.
+   */
+  url: string;
+};
+
 /** A collection whose entries live in the host app's store, reached through a RecordAdapter (schema v2). */
 export type RecordCollectionDef = CollectionBase & {
   storage: 'records';
@@ -166,6 +200,15 @@ export type RecordCollectionDef = CollectionBase & {
   list?: RecordListConfig;
   status?: RecordStatusMapping;
   roles?: CollectionRoles;
+  /**
+   * Ask the record adapter what the caller may do on each listed entry (one
+   * extra store call per page, opt-in so the cost is visible). Without it, a
+   * list shows every entry with the collection's rights and the store decides
+   * on save. Rights are a UI hint either way: the store stays the real gate.
+   */
+  rowRights?: boolean;
+  bulk?: RecordBulkConfig;
+  preview?: RecordPreviewConfig;
 };
 
 export type CollectionDef = FileCollectionDef | RecordCollectionDef;
@@ -314,6 +357,47 @@ export function recordListConfig(c: RecordCollectionDef): NormalizedListConfig {
     sort: { fields: l.sort?.fields ?? [], default: l.sort?.default ?? null },
     pageSize: l.pageSize ?? DEFAULT_PAGE_SIZE,
   };
+}
+
+/** A record collection's bulk block, normalized; null when nothing may be changed in bulk. */
+export type NormalizedBulkConfig = {
+  status: boolean;
+  fields: Array<{ field: string; values?: StatusValue[]; label?: Label }>;
+  delete: boolean;
+  maxItems: number;
+};
+
+export function recordBulkConfig(c: RecordCollectionDef): NormalizedBulkConfig | null {
+  const b = c.bulk;
+  if (!b) return null;
+  const out: NormalizedBulkConfig = {
+    status: Boolean(b.status && c.status),
+    fields: (b.fields ?? []).map((f) => ({ ...f, ...(f.values ? { values: [...f.values] } : {}) })),
+    delete: b.delete === true,
+    maxItems: MAX_BULK_ITEMS,
+  };
+  return out.status || out.fields.length > 0 || out.delete ? out : null;
+}
+
+const PREVIEW_PLACEHOLDER = /\{([^{}]+)\}/g;
+
+/**
+ * The preview link of an entry, from the collection's `preview.url`; null when
+ * there is none or a placeholder has no value.
+ */
+export function recordPreviewUrl(c: Pick<RecordCollectionDef, 'preview'>, entry: { id: string; values: Record<string, unknown> }): string | null {
+  const tpl = c.preview?.url;
+  if (!tpl) return null;
+  let missing = false;
+  const url = tpl.replace(PREVIEW_PLACEHOLDER, (_m, name: string) => {
+    const v = name === 'id' ? entry.id : entry.values[name];
+    if (v === null || v === undefined || v === '' || typeof v === 'object') {
+      missing = true;
+      return '';
+    }
+    return encodeURIComponent(String(v));
+  });
+  return missing ? null : url;
 }
 
 /* ------------------------------ validation ------------------------------ */
@@ -715,6 +799,75 @@ function validateRecordBlocks(
       for (const k of Object.keys(r)) {
         if (k !== 'read' && k !== 'write' && k !== 'delete') at(`${w}.roles.${k}`, 'unknown (read, write, delete)');
         else if (!isStringList(r[k])) at(`${w}.roles.${k}`, 'must be a list of role names');
+      }
+    }
+  }
+
+  if (c.rowRights !== undefined && typeof c.rowRights !== 'boolean') at(`${w}.rowRights`, 'must be a boolean');
+
+  if (c.bulk !== undefined) {
+    const b = c.bulk;
+    if (!isPlainObject(b)) at(`${w}.bulk`, 'must be { status?, fields?, delete? }');
+    else {
+      for (const k of Object.keys(b)) {
+        if (k !== 'status' && k !== 'fields' && k !== 'delete') at(`${w}.bulk.${k}`, 'unknown (status, fields, delete)');
+      }
+      if (b.status !== undefined && typeof b.status !== 'boolean') at(`${w}.bulk.status`, 'must be a boolean');
+      if (b.status === true) {
+        const s = c.status as Record<string, unknown> | undefined;
+        if (!isPlainObject(s)) at(`${w}.bulk.status`, 'needs a status block');
+        else if (fields.get(s.field as string)?.readOnly === true) at(`${w}.bulk.status`, 'the status field is read-only');
+      }
+      if (b.delete !== undefined && typeof b.delete !== 'boolean') at(`${w}.bulk.delete`, 'must be a boolean');
+      if (b.fields !== undefined) {
+        if (!Array.isArray(b.fields)) at(`${w}.bulk.fields`, 'must be an array');
+        else {
+          const seen = new Set<string>();
+          const statusField = isPlainObject(c.status) ? c.status.field : undefined;
+          b.fields.forEach((bf, i) => {
+            const fw = `${w}.bulk.fields[${i}]`;
+            if (!isPlainObject(bf)) return at(fw, 'must be { field, values?, label? }');
+            for (const k of Object.keys(bf)) if (k !== 'field' && k !== 'values' && k !== 'label') at(`${fw}.${k}`, 'unknown (field, values, label)');
+            if (!declared(bf.field, `${fw}.field`)) return;
+            const f = fields.get(bf.field as string) as Record<string, unknown>;
+            if (!BULK_FIELD_KINDS.has(f.kind as FieldKind)) at(`${fw}.field`, `a ${String(f.kind)} field cannot be changed in bulk (boolean, select, relation)`);
+            if (f.readOnly === true) at(`${fw}.field`, 'is read-only');
+            if (bf.field === statusField) at(`${fw}.field`, 'is the status field: use bulk.status');
+            if (seen.has(bf.field as string)) at(fw, `duplicate field ${String(bf.field)}`);
+            seen.add(bf.field as string);
+            if (bf.values !== undefined) {
+              const fits = (v: unknown) =>
+                f.kind === 'boolean'
+                  ? typeof v === 'boolean'
+                  : f.kind === 'select'
+                    ? Array.isArray(f.options) && f.options.some((o) => isPlainObject(o) && o.value === v)
+                    : false;
+              if (!Array.isArray(bf.values) || bf.values.length === 0) at(`${fw}.values`, 'must be a non-empty list');
+              else if (f.kind === 'relation') at(`${fw}.values`, 'is not allowed on a relation field');
+              else bf.values.forEach((v, j) => !fits(v) && at(`${fw}.values[${j}]`, `must be a value of the ${String(f.kind)} field`));
+            }
+            if (bf.label !== undefined && !isLabel(bf.label)) at(`${fw}.label`, 'must be a string or a locale map');
+          });
+        }
+      }
+    }
+  }
+
+  if (c.preview !== undefined) {
+    const p = c.preview;
+    if (!isPlainObject(p) || typeof p.url !== 'string') at(`${w}.preview`, 'must be { url }');
+    else {
+      for (const k of Object.keys(p)) if (k !== 'url') at(`${w}.preview.${k}`, 'unknown (url)');
+      const url = p.url;
+      if (url.length > 2000 || /[\s<>"'\\]/.test(url) || !(/^\/(?!\/)/.test(url) || /^https?:\/\/[^/]/i.test(url))) {
+        at(`${w}.preview.url`, 'must be a site path ("/…") or an http(s) URL, with no spaces or quotes');
+      }
+      for (const m of url.matchAll(/\{([^{}]*)\}/g)) {
+        const name = m[1] as string;
+        if (name === 'id') continue;
+        const f = fields.get(name);
+        if (!f) at(`${w}.preview.url`, `{${name}} is not a declared field`);
+        else if (LIST_KINDS.has(f.kind as FieldKind)) at(`${w}.preview.url`, `{${name}} is a list field`);
       }
     }
   }

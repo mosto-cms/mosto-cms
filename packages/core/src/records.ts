@@ -19,7 +19,7 @@
  *   change on every successful update.
  */
 import type { Access } from './cms.js';
-import { CmsError } from './errors.js';
+import { CmsError, type CmsErrorCode } from './errors.js';
 import {
   FILTER_OPS,
   LIST_KINDS,
@@ -153,8 +153,14 @@ export interface RecordAdapter {
   update(c: RecordCollectionDef, id: string, values: Values, ctx: Ctx & { baseRevision?: string }): Promise<{ revision: string }>;
   /** Delete, with the same zero-row rule as `update`. */
   remove(c: RecordCollectionDef, id: string, ctx: Ctx & { baseRevision?: string }): Promise<void>;
-  /** Optional: what the caller may do on each entry, for the UI. The store stays the real gate. */
-  permissions?(c: RecordCollectionDef, ids: string[], ctx: Ctx): Promise<Record<string, RecordRights>>;
+  /**
+   * Optional: what the caller may do on each entry, for the UI. The store
+   * stays the real gate. Called at most once per page (when the schema opts in
+   * with `rowRights`). `entries`: the same entries as the page just read (or
+   * the one `get` read), so a rule on row values needs no second read. An id
+   * left out of the answer gets no rights.
+   */
+  permissions?(c: RecordCollectionDef, ids: string[], ctx: Ctx, entries?: readonly RecordEntry[]): Promise<Record<string, RecordRights>>;
   /** Optional: the changes of one entry, newest first (e.g. from an audit table). */
   history?(c: RecordCollectionDef, id: string, ctx: Ctx & { limit: number }): Promise<RecordHistoryEntry[]>;
 }
@@ -182,12 +188,35 @@ export interface MediaAdapter {
   publicUrl(path: string): string;
 }
 
-/** Sent to the host after every successful record write (map it to cache tags). */
+/**
+ * Sent to the host after every successful record write (map it to cache tags).
+ * A bulk call sends ONE event with the ids that were written (never the failed ones).
+ */
 export type RecordWriteEvent = {
-  op: 'createEntry' | 'updateEntry' | 'deleteEntry';
+  op: 'createEntry' | 'updateEntry' | 'deleteEntry' | 'updateEntries' | 'deleteEntries';
   collection: string;
   ids: string[];
 };
+
+/** One entry named by a bulk call, with the revision the caller read (optional for people, required for AI). */
+export type BulkItem = { id: string; baseRevision?: string };
+
+/** What happened to one entry of a bulk call. */
+export type BulkItemResult =
+  | { id: string; ok: true; /** New revision (`updateEntries`). */ revision?: string }
+  | {
+      id: string;
+      ok: false;
+      /** `conflict`, `forbidden`, `not_found`, `validation_failed` (with `issues`), `unauthorized` or `internal`. */
+      code: CmsErrorCode;
+      message: string;
+      issues?: ValueIssue[];
+      /** A finer reason, when the store gives one (e.g. `referenced`: other entries still point to it). */
+      reason?: string;
+    };
+
+/** The answer of `updateEntries` / `deleteEntries`: one result per item, in the order sent. */
+export type BulkResult = { results: BulkItemResult[]; succeeded: number; failed: number };
 
 /* ------------------------------ validation ------------------------------ */
 
