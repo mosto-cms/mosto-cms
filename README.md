@@ -34,7 +34,7 @@ from the page. Visual-editing CMSs are usually hosted services. Mosto CMS aims a
 | [`@mosto-cms/adapter-fs`](packages/adapter-fs) | Local files, for development. | in progress |
 | [`@mosto-cms/next`](packages/next) | Next.js: `/api/mosto-cms` endpoint, live content reader with on-demand revalidation, media proxy, the `/admin` page and the overlay component. | in progress |
 | [`@mosto-cms/overlay`](packages/overlay) | Click-to-edit overlay on the live site, the versioned, origin-checked editor `postMessage` protocol, and `mostoField()` for annotations. No dependencies. | in progress |
-| [`@mosto-cms/admin`](packages/admin) | The `/admin` UI: visual mode, forms, history and undo, uploads with in-browser compression, languages side by side; English and Italian; works on phones. | in progress |
+| [`@mosto-cms/admin`](packages/admin) | The `/admin` UI: visual mode, forms, history and undo, uploads with in-browser compression, languages side by side; record collections as a list (search, filters, sort, pages, online/offline) and a per-record form; full screen or embedded in your own page; English and Italian; works on phones. | in progress |
 | [`@mosto-cms/auth`](packages/auth) | Editor sign-in with email and password (no GitHub account), or the site's own login (`resolvePrincipal`); scoped and revocable connector keys. No database. | in progress |
 | `mosto-cms` (CLI) | `npx mosto-cms init` for an existing site. | planned |
 
@@ -43,7 +43,8 @@ from the page. Visual-editing CMSs are usually hosted services. Mosto CMS aims a
 The heart of the project is the open content protocol. Read the spec in
 [`docs/protocol.md`](docs/protocol.md), the credential design in [`docs/auth.md`](docs/auth.md),
 record collections (entries that live in your own database, protocol `mosto-cms/2`) in
-[`docs/records.md`](docs/records.md), and try it with the draft [getting-started guide](docs/getting-started.md) or the
+[`docs/records.md`](docs/records.md) (and what the admin shows for them, plus the embedded layout, in
+[`docs/admin-records.md`](docs/admin-records.md)), and try it with the draft [getting-started guide](docs/getting-started.md) or the
 [`examples/starter`](examples/starter) app.
 
 ## Development

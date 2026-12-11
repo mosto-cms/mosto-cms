@@ -45,8 +45,8 @@ function siteName(site: MostoCmsSite): string {
 }
 
 /** The static shell shown while the session cookie is read (and prerendered under cacheComponents). */
-function AdminLoading(): ReactElement {
-  return <main style={{ minHeight: '100vh', background: '#f2ece0' }} aria-busy />;
+function AdminLoading({ embedded }: { embedded: boolean }): ReactElement {
+  return <div style={{ minHeight: embedded ? 480 : '100vh', height: embedded ? '100%' : undefined, background: '#f2ece0' }} aria-busy />;
 }
 
 /** A Request carrying this page's headers (cookies included), for the host's resolvePrincipal. */
@@ -95,6 +95,8 @@ export function createAdminPage(site: MostoCmsSite, overrides: AdminOptions = {}
         {...(options.pages ? { pages: options.pages } : {})}
         {...(options.poweredBy === false ? { poweredBy: false } : {})}
         {...(options.language ? { language: options.language } : {})}
+        {...(options.layout === 'embedded' ? { layout: 'embedded' as const } : {})}
+        {...(options.collection ? { collection: options.collection } : {})}
       />
     );
   }
@@ -103,7 +105,7 @@ export function createAdminPage(site: MostoCmsSite, overrides: AdminOptions = {}
   // inside the Suspense boundary, as Cache Components requires.
   return function MostoCmsAdminPage(props: PageProps): ReactElement {
     return (
-      <Suspense fallback={<AdminLoading />}>
+      <Suspense fallback={<AdminLoading embedded={options.layout === 'embedded'} />}>
         <MostoCmsAdminSession {...props} />
       </Suspense>
     );

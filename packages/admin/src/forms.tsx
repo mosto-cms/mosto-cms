@@ -1,19 +1,38 @@
 /**
  * Forms mode: every editable field, grouped by collection and entry, with the
  * site's languages side by side. On phones it is a two-step list → form.
+ * Record collections (`mosto-cms/2`) open their own list view and record
+ * form (records.tsx), saved per record instead of with Publish.
  */
 import { useEffect, useState } from 'react';
 
 import { useStore, useUi } from './context.js';
 import { FieldEditor } from './field-editor.js';
 import { entryKey, fieldDef, formRows, labelFor, prettyPath, type CollectionInfo } from './model.js';
+import { RecordsView, useRecords } from './records.js';
 
-export function FormsMode() {
+export function FormsMode({ initialCollection }: { initialCollection?: string | undefined } = {}) {
   const store = useStore();
   const { t, lang } = useUi();
+  const rec = useRecords();
   const { collections, site } = store;
   const [current, setCurrent] = useState<{ collection: string; id: string } | null>(null);
   const [openList, setOpenList] = useState<string | null>(null);
+  const [recordKey, setRecordKey] = useState<string | null>(() => (initialCollection && rec.collections.some((c) => c.key === initialCollection) ? initialCollection : null));
+  const recordInfo = recordKey ? rec.collections.find((c) => c.key === recordKey) : undefined;
+
+  /** Run `go` unless a record form has unsaved changes the editor wants to keep. */
+  const guard = async (go: () => void) => {
+    if (rec.dirty && !(await rec.confirm({ title: t('records.leaveTitle'), body: t('records.leaveBody'), confirmLabel: t('records.leaveConfirm') }))) return;
+    rec.setDirty(false);
+    go();
+  };
+
+  // A file collection asked for at start (`collection` prop) opens like a click on it.
+  useEffect(() => {
+    const c = initialCollection ? collections.find((x) => x.key === initialCollection) : undefined;
+    if (c) void openCollection(c);
+  }, []);
 
   // Single collections (a page) have one entry: load their ids up front.
   useEffect(() => {
@@ -21,6 +40,7 @@ export function FormsMode() {
   }, [collections]);
 
   const openCollection = async (c: CollectionInfo) => {
+    setRecordKey(null);
     if (c.type === 'single') {
       const list = store.entryLists[c.key] ?? (await store.loadEntryList(c.key));
       const first = list[0];
@@ -42,7 +62,7 @@ export function FormsMode() {
   }, [current?.collection, current?.id, entry]);
 
   return (
-    <div className={`mc-forms ${current ? 'mc-forms-detail' : 'mc-forms-list'}`}>
+    <div className={`mc-forms ${current || recordInfo ? 'mc-forms-detail' : 'mc-forms-list'}`}>
       <nav className="mc-nav" aria-label={t('forms.collections')}>
         <div className="mc-nav-group">
           <span className="mc-nav-title">{t('forms.collections')}</span>
@@ -54,9 +74,9 @@ export function FormsMode() {
                 <button
                   type="button"
                   className="mc-nav-item"
-                  aria-current={c.type === 'single' && isCurrent ? 'true' : undefined}
+                  aria-current={c.type === 'single' && isCurrent && !recordInfo ? 'true' : undefined}
                   aria-expanded={c.type === 'list' ? openList === c.key : undefined}
-                  onClick={() => void openCollection(c)}
+                  onClick={() => void guard(() => void openCollection(c))}
                 >
                   <span>{labelFor(c.label, lang, site.locales)}</span>
                   <span className="mc-row" style={{ gap: 6 }}>
@@ -71,8 +91,13 @@ export function FormsMode() {
                         key={e.id}
                         type="button"
                         className="mc-nav-item"
-                        aria-current={isCurrent && current?.id === e.id ? 'true' : undefined}
-                        onClick={() => setCurrent({ collection: c.key, id: e.id })}
+                        aria-current={isCurrent && current?.id === e.id && !recordInfo ? 'true' : undefined}
+                        onClick={() =>
+                          void guard(() => {
+                            setRecordKey(null);
+                            setCurrent({ collection: c.key, id: e.id });
+                          })
+                        }
                       >
                         {e.title}
                       </button>
@@ -84,10 +109,34 @@ export function FormsMode() {
             );
           })}
         </div>
+        {rec.collections.length > 0 ? (
+          <div className="mc-nav-group">
+            <span className="mc-nav-title">{t('records.navTitle')}</span>
+            {rec.collections.map((c) => (
+              <button
+                key={c.key}
+                type="button"
+                className="mc-nav-item"
+                aria-current={recordKey === c.key ? 'true' : undefined}
+                data-testid={`mc-nav-records-${c.key}`}
+                onClick={() =>
+                  void guard(() => {
+                    setCurrent(null);
+                    setRecordKey(c.key);
+                  })
+                }
+              >
+                <span>{labelFor(c.label, lang, site.locales)}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
       </nav>
 
-      <section className="mc-content" aria-live="polite">
-        {!current || !collection ? (
+      <section className={recordInfo ? 'mc-content mc-content-records' : 'mc-content'} aria-live={recordInfo ? undefined : 'polite'}>
+        {recordInfo ? (
+          <RecordsView key={recordInfo.key} info={recordInfo} onExit={() => setRecordKey(null)} />
+        ) : !current || !collection ? (
           <div className="mc-content-inner">
             <p className="mc-muted">{t('forms.choose')}</p>
           </div>

@@ -7,6 +7,9 @@
  *   on History and Undo in /admin.
  * - With it (production), content is committed to the GitHub repo and read
  *   back live through the Next.js data cache.
+ * - MOSTO_CMS_DEMO_RECORDS=1 turns on the shop's record collections (products
+ *   and categories) with an in-memory demo store, reset on every restart. A
+ *   real site passes its own RecordAdapter here (docs/records.md).
  */
 import { createFsAdapter } from '@mosto-cms/adapter-fs';
 import { githubAdapterFromEnv } from '@mosto-cms/adapter-github';
@@ -14,6 +17,7 @@ import { createContentReader, defineMostoCms, fsSource, githubSourceFromEnv } fr
 
 import home from './content/home.json';
 import products from './content/products.json';
+import { demoRecords } from './lib/demo-records';
 import schema from './mosto-cms.schema.json';
 
 /** Where content/ lives on disk (the e2e tests point it at a temporary copy). */
@@ -22,6 +26,7 @@ const contentRoot = () => process.env.MOSTO_CMS_CONTENT_ROOT || process.cwd();
 export const cms = defineMostoCms({
   schema,
   adapter: (env) => githubAdapterFromEnv(env) ?? createFsAdapter({ root: contentRoot(), git: env.MOSTO_CMS_FS_GIT === '1' }),
+  ...(process.env.MOSTO_CMS_DEMO_RECORDS === '1' ? { records: { adapter: () => demoRecords() } } : {}),
   admin: {
     pages: [
       { path: '/', label: 'Home (English)' },

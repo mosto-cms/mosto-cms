@@ -1,6 +1,6 @@
 {
   "$schema": "../../packages/core/schema.json",
-  "version": 1,
+  "version": 2,
   "site": { "name": "Trattoria Starter" },
   "locales": ["en", "it"],
   "defaultLocale": "en",
@@ -37,6 +37,54 @@
         { "path": "it.description", "kind": "text", "label": { "en": "Description", "it": "Descrizione" }, "maxLength": 140 },
         { "path": "price", "kind": "text", "label": { "en": "Price", "it": "Prezzo" }, "ai": { "locked": true } }
       ]
+    },
+    {
+      "key": "categories",
+      "storage": "records",
+      "label": { "en": "Shop categories", "it": "Categorie del negozio" },
+      "titleField": "name",
+      "fields": [{ "path": "name", "kind": "text", "label": { "en": "Name", "it": "Nome" }, "required": true, "maxLength": 40 }],
+      "list": { "search": ["name"], "sort": { "fields": ["name"], "default": { "field": "name", "dir": "asc" } } }
+    },
+    {
+      "key": "shop",
+      "storage": "records",
+      "label": { "en": "Shop products", "it": "Prodotti del negozio" },
+      "titleField": "{locale}.name",
+      "fields": [
+        { "path": "en.name", "kind": "text", "label": { "en": "Name", "it": "Nome" }, "required": true, "maxLength": 60 },
+        { "path": "it.name", "kind": "text", "label": { "en": "Name", "it": "Nome" }, "maxLength": 60 },
+        { "path": "description", "kind": "multiline", "label": { "en": "Description", "it": "Descrizione" }, "maxLength": 400 },
+        { "path": "price", "kind": "number", "label": { "en": "Price (EUR)", "it": "Prezzo (EUR)" }, "min": 0, "step": 0.01, "ai": { "locked": true } },
+        { "path": "stock", "kind": "number", "label": { "en": "In stock", "it": "Disponibili" }, "integer": true, "min": 0 },
+        {
+          "path": "kind",
+          "kind": "select",
+          "label": { "en": "Kind", "it": "Tipo" },
+          "options": [
+            { "value": "glass", "label": { "en": "Glass", "it": "Vetro" } },
+            { "value": "food", "label": { "en": "Food", "it": "Alimentari" } },
+            { "value": "linen", "label": { "en": "Linen", "it": "Tessili" } }
+          ]
+        },
+        { "path": "online", "kind": "boolean", "label": { "en": "Online", "it": "Online" } },
+        { "path": "category", "kind": "relation", "label": { "en": "Category", "it": "Categoria" }, "target": "categories" },
+        { "path": "launchedOn", "kind": "date", "label": { "en": "On sale since", "it": "In vendita dal" } },
+        { "path": "cover", "kind": "image", "label": { "en": "Photo", "it": "Foto" } },
+        { "path": "updatedAt", "kind": "date", "time": true, "label": { "en": "Last change", "it": "Ultima modifica" }, "readOnly": true }
+      ],
+      "list": {
+        "columns": ["cover", "en.name", "kind", "price", "stock", "online"],
+        "search": ["en.name", "it.name", "description"],
+        "filters": [
+          { "field": "kind", "op": "in" },
+          { "field": "price", "op": "range", "label": { "en": "Price", "it": "Prezzo" } },
+          { "field": "category", "op": "eq" }
+        ],
+        "sort": { "fields": ["en.name", "price", "stock"], "default": { "field": "en.name", "dir": "asc" } },
+        "pageSize": 10
+      },
+      "status": { "field": "online", "published": true, "draft": false }
     }
   ]
 }

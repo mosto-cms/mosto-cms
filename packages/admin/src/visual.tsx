@@ -16,7 +16,7 @@ import { useStore, useUi } from './context.js';
 import { FieldEditor } from './field-editor.js';
 import { entryKey, fieldDef, labelFor, prettyPath, siblingPaths, splitLocale, storedValue, type CollectionInfo, type FieldRef, type FieldValue } from './model.js';
 
-/** The admin speaks mosto-cms/1 (file collections only), so every kind it sees is one the page overlay knows. */
+/** Visual mode only sees file collections (record collections have their own list and form), so every kind it sees is one the page overlay knows. */
 const pageKind = (kind: ResolvedField['kind']): SelectedField['kind'] => kind as SelectedField['kind'];
 
 export type PreviewPage = { path: string; label?: string };

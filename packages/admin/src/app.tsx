@@ -1,8 +1,12 @@
 /**
  * `<MostoAdmin>`: the whole `/admin` interface. Mounted by
  * `@mosto-cms/next/admin`, or by any React page that serves the site's
- * `/api/mosto-cms` route. It covers the viewport, so the site's own layout
- * stays hidden behind it.
+ * `/api/mosto-cms` route.
+ *
+ * Two layouts: `fullscreen` (the default) covers the viewport, so the site's
+ * own layout stays hidden behind it; `embedded` fills the box it is put in
+ * (no fixed positioning, no page-wide z-index, the URL hash left alone), so a
+ * host app can show it inside its own panel page.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
@@ -36,6 +40,14 @@ export type MostoAdminProps = {
   hostSignIn?: { url: string; label?: string } | null;
   /** Show the CMS's own email and password form. Default true. */
   editorLogin?: boolean;
+  /**
+   * `fullscreen` (default): covers the whole viewport. `embedded`: fills its
+   * parent element, which sets the size (give it a height, e.g. `100%` of the
+   * panel's content area or `calc(100dvh - 64px)`).
+   */
+  layout?: 'fullscreen' | 'embedded';
+  /** Open this collection first (in "All content"), e.g. a record collection's key. */
+  collection?: string;
 };
 
 export function MostoAdmin(props: MostoAdminProps) {
@@ -47,6 +59,7 @@ export function MostoAdmin(props: MostoAdminProps) {
   const [ended, setEnded] = useState(false);
   const [lang, setLangState] = useState<UiLanguage>(props.language ?? 'en');
   const touch = useTouch();
+  const layout = props.layout === 'embedded' ? 'embedded' : 'fullscreen';
 
   useEffect(() => {
     if (props.language) return;
@@ -59,15 +72,16 @@ export function MostoAdmin(props: MostoAdminProps) {
     setLangState(pickLanguage(navigator.languages ?? [navigator.language], stored));
   }, [props.language]);
 
-  // The admin covers the page: stop the site behind it from scrolling.
+  // Full screen, the admin covers the page: stop the site behind it from scrolling.
   useEffect(() => {
+    if (layout !== 'fullscreen') return;
     const html = document.documentElement;
     const before = html.style.overflow;
     html.style.overflow = 'hidden';
     return () => {
       html.style.overflow = before;
     };
-  }, []);
+  }, [layout]);
 
   const setLang = useCallback((l: UiLanguage) => {
     setLangState(l);
@@ -90,9 +104,19 @@ export function MostoAdmin(props: MostoAdminProps) {
   return (
     <UiContext.Provider value={ui}>
       <style>{ADMIN_CSS}</style>
-      <div className="mc-root" lang={lang} data-mosto-cms-admin="">
+      <div className={`mc-root mc-${layout}`} lang={lang} data-mosto-cms-admin="" data-layout={layout}>
         {editor ? (
-          <Workspace client={client} editor={editor} siteName={props.siteName ?? ''} pages={pages} siteOrigin={siteOrigin} poweredBy={poweredBy} onSignedOut={signedOut} />
+          <Workspace
+            client={client}
+            editor={editor}
+            siteName={props.siteName ?? ''}
+            pages={pages}
+            siteOrigin={siteOrigin}
+            poweredBy={poweredBy}
+            layout={layout}
+            collection={props.collection}
+            onSignedOut={signedOut}
+          />
         ) : (
           <LoginScreen
             client={client}

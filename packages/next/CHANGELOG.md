@@ -4,6 +4,9 @@
 
 ### Patch Changes
 
+- `createAdminPage(cms, { layout: 'embedded', collection })` (also in `admin` options): mount
+  the admin inside a page of the host app, opened on a collection. See docs/admin-records.md.
+
 - Record collections: `defineMostoCms({ records: { adapter, revalidate } })`. The route
   handler negotiates `mosto-cms/2` (`X-Mosto-Protocol`), passes the caller to the record adapter
   (a host user with their roles; a connector key acting as AI names the person with

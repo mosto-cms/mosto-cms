@@ -290,6 +290,10 @@ demos, and as a reference.
 
 ## 4. Building a client (an admin list and form)
 
+`@mosto-cms/admin` already does all of this: see [`admin-records.md`](admin-records.md) for
+what it shows for a record collection and how to mount it inside your own app. The rules below
+are for any other client.
+
 - Send `X-Mosto-Protocol: mosto-cms/2` on every call; check that the answer's `protocol` is
   `mosto-cms/2`.
 - `describe` → collections with `storage` and, for records, `capabilities` (`create`,

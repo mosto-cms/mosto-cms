@@ -2,7 +2,13 @@
  * A small client for `POST /api/mosto-cms` with the editor session cookie.
  * Every failure becomes an `AdminError` carrying the protocol error code, so
  * the UI branches on codes, never on messages.
+ *
+ * It asks for `mosto-cms/2` on every call (`X-Mosto-Protocol`), so record
+ * collections are listed. A server that predates it answers `mosto-cms/1`,
+ * which the admin also speaks: file collections work the same either way.
  */
+import { PROTOCOL_HEADER, PROTOCOL_VERSION_2 } from '@mosto-cms/core';
+
 export type ErrorCode =
   | 'bad_request'
   | 'unauthorized'
@@ -14,6 +20,7 @@ export type ErrorCode =
   | 'invalid_value'
   | 'unsupported'
   | 'invalid_schema'
+  | 'validation_failed'
   | 'internal'
   | 'network';
 
@@ -47,7 +54,7 @@ async function send(fetchImpl: typeof fetch, url: string, body: unknown): Promis
   try {
     res = await fetchImpl(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      headers: { 'content-type': 'application/json', accept: 'application/json', [PROTOCOL_HEADER]: PROTOCOL_VERSION_2 },
       credentials: 'same-origin',
       body: JSON.stringify(body),
     });

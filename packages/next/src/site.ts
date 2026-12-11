@@ -148,6 +148,14 @@ export type AdminOptions = {
   poweredBy?: boolean;
   /** Force the admin language ("en" or "it"); default: the editor's browser, switchable. */
   language?: 'en' | 'it';
+  /**
+   * `fullscreen` (default) covers the viewport. `embedded` fills the element it
+   * is rendered in, to mount the admin inside a page of the host app (e.g. a
+   * panel page under the host's own header and menu); the host sets its height.
+   */
+  layout?: 'fullscreen' | 'embedded';
+  /** Open this collection first, e.g. a record collection's key. */
+  collection?: string;
 };
 
 export type MostoCmsSite = ReturnType<typeof defineMostoCms>;

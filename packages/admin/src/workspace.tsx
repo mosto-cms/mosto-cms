@@ -2,14 +2,17 @@
  * The signed-in admin: header (site, modes, Publish, account), the current
  * mode, notices and toasts.
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { AdminError, type Editor, type ProtocolClient } from './client.js';
 import { StoreContext, useUi } from './context.js';
+import { useConfirm } from './dialog.js';
 import { FormsMode } from './forms.js';
 import { HistoryMode } from './history.js';
 import { LANGUAGE_NAMES, UI_LANGUAGES } from './i18n.js';
 import { labelFor, type CollectionInfo, type SiteInfo } from './model.js';
+import type { RecordCollectionInfo } from './records-model.js';
+import { RecordsContext, useTitleCache, type RecordsCtx } from './records.js';
 import { useWorkspaceStore } from './store.js';
 import { errorText, Notice, PoweredBy, Spinner, Toasts, useToasts } from './ui.js';
 import { VisualMode, type PreviewPage } from './visual.js';
@@ -17,10 +20,19 @@ import { VisualMode, type PreviewPage } from './visual.js';
 export type Mode = 'visual' | 'forms' | 'history';
 const MODES: Mode[] = ['visual', 'forms', 'history'];
 
-function initialMode(): Mode {
-  if (typeof window === 'undefined') return 'visual';
-  const h = window.location.hash.replace('#', '');
-  return (MODES as string[]).includes(h) ? (h as Mode) : 'visual';
+function initialMode(opts: { embedded: boolean; collection?: string | undefined }): Mode {
+  if (typeof window !== 'undefined' && !opts.embedded) {
+    const h = window.location.hash.replace('#', '');
+    if ((MODES as string[]).includes(h)) return h as Mode;
+  }
+  return opts.collection ? 'forms' : 'visual';
+}
+
+/** `listEditableFields` holds both kinds; the file workspace (drafts, Publish) only sees file collections. */
+function splitCollections(all: Array<CollectionInfo | RecordCollectionInfo>): { collections: CollectionInfo[]; records: RecordCollectionInfo[] } {
+  const records = all.filter((c): c is RecordCollectionInfo => (c as { storage?: string }).storage === 'records');
+  const collections = all.filter((c) => (c as { storage?: string }).storage !== 'records') as CollectionInfo[];
+  return { collections, records };
 }
 
 export function Workspace(props: {
@@ -30,10 +42,14 @@ export function Workspace(props: {
   pages: PreviewPage[];
   siteOrigin: string;
   poweredBy: boolean;
+  /** `embedded`: mounted inside a host page (the URL hash is the host's). */
+  layout: 'fullscreen' | 'embedded';
+  /** Open this collection first ("All content"). */
+  collection?: string | undefined;
   onSignedOut(reason?: 'ended'): void;
 }) {
   const { t } = useUi();
-  const [data, setData] = useState<{ site: SiteInfo; collections: CollectionInfo[] } | null>(null);
+  const [data, setData] = useState<{ site: SiteInfo; collections: CollectionInfo[]; records: RecordCollectionInfo[] } | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
   const [toasts, toast] = useToasts();
   const { onSignedOut, client } = props;
@@ -41,8 +57,8 @@ export function Workspace(props: {
   const load = useCallback(async () => {
     setFatal(null);
     try {
-      const [site, collections] = await Promise.all([client.call<SiteInfo>('describe'), client.call<CollectionInfo[]>('listEditableFields')]);
-      setData({ site, collections });
+      const [site, all] = await Promise.all([client.call<SiteInfo>('describe'), client.call<Array<CollectionInfo | RecordCollectionInfo>>('listEditableFields')]);
+      setData({ site, ...splitCollections(all) });
     } catch (err) {
       if (err instanceof AdminError && err.code === 'unauthorized') onSignedOut('ended');
       else setFatal(errorText(err, t));
@@ -73,13 +89,14 @@ export function Workspace(props: {
       </div>
     );
   }
-  return <Loaded {...props} site={data.site} collections={data.collections} toasts={toasts} toast={toast} />;
+  return <Loaded {...props} site={data.site} collections={data.collections} records={data.records} toasts={toasts} toast={toast} />;
 }
 
-function Loaded(props: Parameters<typeof Workspace>[0] & { site: SiteInfo; collections: CollectionInfo[]; toasts: Array<{ id: number; text: string }>; toast(text: string): void }) {
+function Loaded(props: Parameters<typeof Workspace>[0] & { site: SiteInfo; collections: CollectionInfo[]; records: RecordCollectionInfo[]; toasts: Array<{ id: number; text: string }>; toast(text: string): void }) {
   const ui = useUi();
   const { t, lang } = ui;
-  const [mode, setModeState] = useState<Mode>(initialMode);
+  const embedded = props.layout === 'embedded';
+  const [mode, setModeState] = useState<Mode>(() => initialMode({ embedded, collection: props.collection }));
   const [error, setError] = useState<unknown>(null);
   const { onSignedOut } = props;
 
@@ -97,21 +114,35 @@ function Loaded(props: Parameters<typeof Workspace>[0] & { site: SiteInfo; colle
   const store = useWorkspaceStore({ client: props.client, site: props.site, collections: props.collections, t, lang, onError, toast: props.toast });
   const pending = Object.keys(store.drafts).length;
 
-  const setMode = (m: Mode) => {
+  // Record collections: per-record saves, a title cache, one confirmation dialog.
+  const [confirm, dialog] = useConfirm();
+  const [recordDirty, setRecordDirty] = useState(false);
+  const locale = props.site.locales.includes(lang) ? lang : props.site.defaultLocale;
+  const titleCache = useTitleCache(props.client, locale);
+  const records = useMemo<RecordsCtx>(
+    () => ({ collections: props.records, locale, confirm, dirty: recordDirty, setDirty: setRecordDirty, ...titleCache }),
+    [props.records, locale, confirm, recordDirty, titleCache],
+  );
+
+  const setMode = async (m: Mode) => {
+    if (m === mode) return;
+    // A record form with unsaved changes would be lost: ask first.
+    if (recordDirty && !(await confirm({ title: t('records.leaveTitle'), body: t('records.leaveBody'), confirmLabel: t('records.leaveConfirm') }))) return;
+    setRecordDirty(false);
     setModeState(m);
-    if (typeof window !== 'undefined') window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#${m}`);
+    if (typeof window !== 'undefined' && !embedded) window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#${m}`);
   };
 
-  // Leaving with unpublished changes asks first.
+  // Leaving with unpublished or unsaved changes asks first.
   useEffect(() => {
-    if (pending === 0) return;
+    if (pending === 0 && !recordDirty) return;
     const onLeave = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = t('publish.leave');
     };
     window.addEventListener('beforeunload', onLeave);
     return () => window.removeEventListener('beforeunload', onLeave);
-  }, [pending, t]);
+  }, [pending, recordDirty, t]);
 
   const conflict = error instanceof AdminError && error.code === 'conflict';
   const files = Object.fromEntries(props.collections.filter((c) => c.file).map((c) => [c.file as string, labelFor(c.label, lang, props.site.locales)]));
@@ -121,12 +152,13 @@ function Loaded(props: Parameters<typeof Workspace>[0] & { site: SiteInfo; colle
   const onTabKey = (e: React.KeyboardEvent, i: number) => {
     if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
     const next = (i + (e.key === 'ArrowRight' ? 1 : MODES.length - 1)) % MODES.length;
-    setMode(MODES[next] as Mode);
+    void setMode(MODES[next] as Mode);
     tabs.current[next]?.focus();
   };
 
   return (
     <StoreContext.Provider value={store}>
+      <RecordsContext.Provider value={records}>
       <header className="mc-header">
         <div className="mc-brand">
           <span className="mc-brand-name" title={name}>
@@ -148,7 +180,7 @@ function Loaded(props: Parameters<typeof Workspace>[0] & { site: SiteInfo; colle
               aria-controls="mc-main"
               tabIndex={mode === m ? 0 : -1}
               className="mc-tab"
-              onClick={() => setMode(m)}
+              onClick={() => void setMode(m)}
               onKeyDown={(e) => onTabKey(e, i)}
             >
               {t(`tabs.${m}`)}
@@ -222,10 +254,12 @@ function Loaded(props: Parameters<typeof Workspace>[0] & { site: SiteInfo; colle
 
       <main className="mc-main" id="mc-main" role="tabpanel" aria-labelledby={`mc-tab-${mode}`}>
         {mode === 'visual' ? <VisualMode pages={props.pages} siteOrigin={props.siteOrigin} /> : null}
-        {mode === 'forms' ? <FormsMode /> : null}
+        {mode === 'forms' ? <FormsMode initialCollection={props.collection} /> : null}
         {mode === 'history' ? <HistoryMode files={files} /> : null}
       </main>
       <Toasts items={props.toasts} />
+      {dialog}
+      </RecordsContext.Provider>
     </StoreContext.Provider>
   );
 }
