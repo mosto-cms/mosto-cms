@@ -1,5 +1,13 @@
 # @mosto-cms/adapter-github
 
+## 0.1.0-alpha.6
+
+### Patch Changes
+
+- Released in lockstep with record photos, row rights, bulk changes and record history
+  (`@mosto-cms/core`, `@mosto-cms/next`, `@mosto-cms/admin`, `@mosto-cms/adapter-supabase`):
+  no change in this package.
+
 ## 0.1.0-alpha.5
 
 ### Patch Changes

@@ -1,9 +1,11 @@
 # @mosto-cms/admin
 
-## Unreleased
+## 0.1.0-alpha.6
 
 ### Patch Changes
 
+- A person whose scope holds only record collections (no page copy) gets the lists alone:
+  the visual editor and the publish history tabs are hidden and the admin opens on the lists.
 - Record history panel under the record form: who, when, what, an AI badge, before/after
   per field, bulk grouping, Load more, "Use this value" (an unsaved change to review and
   save), read-only rows included, English and Italian, phone layout.

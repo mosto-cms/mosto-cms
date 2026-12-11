@@ -1,9 +1,12 @@
 # @mosto-cms/core
 
-## Unreleased
+## 0.1.0-alpha.6
 
 ### Patch Changes
 
+- `bulk.delete` may name the host roles allowed to delete a selection (e.g. `["manager"]`):
+  others with the `delete` role still delete one entry at a time, get `bulkDelete: false` in
+  their capabilities and `forbidden` (reason `role`) from `deleteEntries`.
 - Record history: `ctx.audit` and `ctx.warn` on every record write, `warnings:
   ['history_failed']` (the write is never undone), bulk `batchId`; `entryHistory` with
   `cursor` / `next`, default 50, a readable-entry check and a cleaned answer; photo actions in

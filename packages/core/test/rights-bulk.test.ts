@@ -429,6 +429,30 @@ describe('deleteEntries', () => {
     expect(records.rows('products').map((r) => r.id)).toEqual(['p2', 'p3']);
   });
 
+  it('bulk.delete with a list of roles: others may delete one entry, never in bulk', async () => {
+    const schema = withProducts((c) => {
+      (c.roles as Record<string, unknown>).delete = ['editor', 'contributor'];
+      (c.bulk as Record<string, unknown>).delete = ['editor'];
+    });
+    expect(recordBulkConfig(products(schema))).toMatchObject({ delete: true, deleteRoles: ['editor'] });
+    expect(validateJson(schema), JSON.stringify(validateJson.errors)).toBe(true);
+    const records = createMemoryRecordAdapter({ rows: { products: productRows } });
+    const agent = createCms({ schema, adapter: createMemoryAdapter(pagesFile), protocol: 'mosto-cms/2', records, principal: contributor });
+    const caps = agent.describe().collections.find((c) => c.key === 'products')?.capabilities;
+    expect(caps).toMatchObject({ delete: true, bulkDelete: false });
+    const why = await expectCode(agent.deleteEntries({ collection: 'products', items: [{ id: 'p1' }] }), 'forbidden');
+    expect(why.details?.reason).toBe('role');
+    expect(records.calls.remove).toBe(0);
+    await agent.deleteEntry({ collection: 'products', id: 'p1' });
+    expect(records.rows('products').map((r) => r.id)).toEqual(['p2', 'p3']);
+    const manager = createCms({ schema, adapter: createMemoryAdapter(pagesFile), protocol: 'mosto-cms/2', records, principal: editor });
+    expect(manager.describe().collections.find((c) => c.key === 'products')?.capabilities).toMatchObject({ delete: true, bulkDelete: true });
+    const res = await manager.deleteEntries({ collection: 'products', items: [{ id: 'p2' }] });
+    expect(res.results.map(statusOf)).toEqual(['ok']);
+    expect(issuesOf(withProducts((c) => ((c.bulk as Record<string, unknown>).delete = [])))).toContain('bulk.delete');
+    expect(issuesOf(withProducts((c) => ((c.bulk as Record<string, unknown>).delete = ['editor', ''])))).toContain('bulk.delete');
+  });
+
   it('AI never deletes, even in bulk: refused before anything else', async () => {
     const ai = recordsSetup({ principal: { ...editor, onBehalfOf: editor.email }, access: { write: true, actor: 'ai' } });
     const why = await expectCode(ai.cms.deleteEntries({ collection: 'products', items: [{ id: 'p1', baseRevision: 'x' }] }), 'forbidden');

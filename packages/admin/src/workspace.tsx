@@ -20,12 +20,21 @@ import { VisualMode, type PreviewPage } from './visual.js';
 export type Mode = 'visual' | 'forms' | 'history';
 const MODES: Mode[] = ['visual', 'forms', 'history'];
 
-function initialMode(opts: { embedded: boolean; collection?: string | undefined }): Mode {
+function initialMode(opts: { embedded: boolean; collection?: string | undefined; modes: Mode[] }): Mode {
+  if (opts.modes.length === 1) return opts.modes[0] as Mode;
   if (typeof window !== 'undefined' && !opts.embedded) {
     const h = window.location.hash.replace('#', '');
-    if ((MODES as string[]).includes(h)) return h as Mode;
+    if ((opts.modes as string[]).includes(h)) return h as Mode;
   }
   return opts.collection ? 'forms' : 'visual';
+}
+
+/**
+ * The modes a person can use: with no page-copy (file) collection in their scope, only the
+ * lists (record collections) make sense, so the visual editor and the publish history are hidden.
+ */
+function modesFor(collections: readonly unknown[], records: readonly unknown[]): Mode[] {
+  return collections.length === 0 && records.length > 0 ? ['forms'] : MODES;
 }
 
 /** `listEditableFields` holds both kinds; the file workspace (drafts, Publish) only sees file collections. */
@@ -96,7 +105,8 @@ function Loaded(props: Parameters<typeof Workspace>[0] & { site: SiteInfo; colle
   const ui = useUi();
   const { t, lang } = ui;
   const embedded = props.layout === 'embedded';
-  const [mode, setModeState] = useState<Mode>(() => initialMode({ embedded, collection: props.collection }));
+  const modes = useMemo(() => modesFor(props.collections, props.records), [props.collections, props.records]);
+  const [mode, setModeState] = useState<Mode>(() => initialMode({ embedded, collection: props.collection, modes }));
   const [error, setError] = useState<unknown>(null);
   const { onSignedOut } = props;
 
@@ -151,8 +161,8 @@ function Loaded(props: Parameters<typeof Workspace>[0] & { site: SiteInfo; colle
   const tabs = useRef<Array<HTMLButtonElement | null>>([]);
   const onTabKey = (e: React.KeyboardEvent, i: number) => {
     if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
-    const next = (i + (e.key === 'ArrowRight' ? 1 : MODES.length - 1)) % MODES.length;
-    void setMode(MODES[next] as Mode);
+    const next = (i + (e.key === 'ArrowRight' ? 1 : modes.length - 1)) % modes.length;
+    void setMode(modes[next] as Mode);
     tabs.current[next]?.focus();
   };
 
@@ -167,7 +177,7 @@ function Loaded(props: Parameters<typeof Workspace>[0] & { site: SiteInfo; colle
           <span className="mc-brand-sub">{t('app.title')}</span>
         </div>
         <div className="mc-tabs" role="tablist" aria-label={t('tabs.label')}>
-          {MODES.map((m, i) => (
+          {modes.map((m, i) => (
             <button
               key={m}
               ref={(el) => {
