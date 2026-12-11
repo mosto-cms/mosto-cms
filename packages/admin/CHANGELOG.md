@@ -4,8 +4,21 @@
 
 ### Patch Changes
 
-- Type-only update for the wider field kinds of `@mosto-cms/core` (the admin speaks
-  `mosto-cms/1` and never receives record collections). No behaviour change.
+- Record collections in the admin. The admin now asks for `mosto-cms/2` on every call
+  (`X-Mosto-Protocol`); a server that only speaks `mosto-cms/1` gets the same admin as before.
+  Record collections appear in All content under Lists: a list driven by the schema's `list`
+  block (columns with thumbnails and an online/offline switch from `status`, a debounced search,
+  filter chips and ranges, sortable columns limited to `sort.fields`, Load more with the
+  server's cursor) and a record form with one input per kind (text, multiline, url, number,
+  boolean switch, select, date and date-time, relation picker, list; read-only fields
+  disabled; photos shown read-only until a media adapter exists). One form = one write
+  (`createEntry`, or `updateEntry` with only the changed fields and the `baseRevision` read);
+  `validation_failed` issues under their fields, `conflict` with Reload, `forbidden` and
+  `not_found` never shown as saved; delete after a confirmation dialog; unsaved-changes guard.
+- New props `layout: 'fullscreen' | 'embedded'` (default `fullscreen`, unchanged) and
+  `collection`. `embedded` fills its parent (no fixed positioning, no page-wide z-index, page
+  scroll and URL hash untouched) so a host app can mount the admin in its own page.
+- English and Italian for everything above. See docs/admin-records.md.
 
 ## 0.1.0-alpha.4
 

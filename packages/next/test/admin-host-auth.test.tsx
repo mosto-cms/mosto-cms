@@ -20,12 +20,12 @@ import { createAdminPage } from '../src/admin.js';
 import type { HostPrincipal, MostoCmsOptions } from '../src/index.js';
 import { setup } from './fixtures.js';
 
-type AdminProps = { editor: unknown; hostSignIn?: unknown; editorLogin?: boolean };
+type AdminProps = { editor: unknown; hostSignIn?: unknown; editorLogin?: boolean; layout?: string; collection?: string };
 
 /** Render the page down to the <MostoAdmin> element and return its props. */
-async function adminProps(overrides: Partial<MostoCmsOptions>): Promise<AdminProps> {
+async function adminProps(overrides: Partial<MostoCmsOptions>, adminOverrides: Parameters<typeof createAdminPage>[1] = {}): Promise<AdminProps> {
   const { site } = await setup(overrides);
-  const page = createAdminPage(site)({ searchParams: Promise.resolve({}) }) as ReactElement<{ children: ReactElement }>;
+  const page = createAdminPage(site, adminOverrides)({ searchParams: Promise.resolve({}) }) as ReactElement<{ children: ReactElement }>;
   expect(page.type).toBe(Suspense);
   const inner = page.props.children as ReactElement<Record<string, unknown>>;
   const out = (await (inner.type as (p: unknown) => Promise<ReactElement<AdminProps>>)(inner.props)) as ReactElement<AdminProps>;
@@ -71,5 +71,15 @@ describe('createAdminPage with a host-auth hook', () => {
     const props = await adminProps({});
     expect(props.editor).toBeNull();
     expect(props.hostSignIn).toBeUndefined();
+    expect(props.layout).toBeUndefined();
+  });
+
+  it('mounts embedded in a host page, opened on a collection, with the host user', async () => {
+    jar.cookie = 'host-session=abc';
+    const props = await adminProps(
+      { auth: { resolvePrincipal: () => ({ email: 'maria@example.com', name: 'Maria' }) } },
+      { layout: 'embedded', collection: 'products' },
+    );
+    expect(props).toMatchObject({ editor: { email: 'maria@example.com', via: 'host' }, layout: 'embedded', collection: 'products' });
   });
 });

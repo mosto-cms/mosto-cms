@@ -205,7 +205,7 @@ function move<T>(xs: T[], from: number, to: number): T[] {
   return out;
 }
 
-function ListControl({ def, items, onChange, labelId }: { def: ResolvedField; items: string[]; onChange: (v: string[]) => void; labelId: string }) {
+export function ListControl({ def, items, onChange, labelId }: { def: Pick<ResolvedField, 'maxItems'>; items: string[]; onChange: (v: string[]) => void; labelId: string }) {
   const { t } = useUi();
   const full = def.maxItems != null && items.length >= def.maxItems;
   return (

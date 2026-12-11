@@ -10,6 +10,11 @@ who run a small business, not for developers:
   included. E switches mode. Then Publish: all edits go out together as one commit.
 - **All content**: every editable field as a form, grouped by page or list, with the site's
   languages side by side.
+- **Lists** (record collections, protocol `mosto-cms/2`): entries that live in the site's own
+  database, as a list driven by the schema (columns, search, filters, sort, pages, an
+  online/offline switch per row) and a form per entry, saved one entry at a time, never shown
+  as saved when the store refuses. See
+  [docs/admin-records.md](https://github.com/mosto-cms/mosto-cms/blob/main/docs/admin-records.md).
 - **History**: recent publishes with Undo (`revert`), asking again if something changed since.
 - **Uploads**: photos compressed in the browser (longest side 2400 px, WebP when accepted),
   size and type checked before sending.
@@ -26,5 +31,8 @@ import { MostoAdmin } from '@mosto-cms/admin';
 
 <MostoAdmin apiPath="/api/mosto-cms" siteName="Trattoria" editor={signedInEditorOrNull} pages={[{ path: '/' }]} />
 ```
+
+`layout="embedded"` fills the element it is rendered in instead of covering the viewport, to
+show the admin inside a page of your own app; `collection="products"` opens a collection first.
 
 React 19. MIT licensed.

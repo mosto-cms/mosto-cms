@@ -22,6 +22,12 @@ Sign in at http://localhost:3000/admin. Without `MOSTO_CMS_GITHUB_REPO`, publish
 files in `content/` directly; add `MOSTO_CMS_FS_GIT=1` to also commit each publish, which turns
 on History and Undo.
 
+Record collections: set `MOSTO_CMS_DEMO_RECORDS=1` to turn on the shop's products and categories
+(schema version 2, `storage: "records"`) with an in-memory demo store (`lib/demo-records.ts`,
+fake data, reset on every restart). They appear in /admin under All content → Lists, and
+`/panel` shows the admin embedded in a host page (`createAdminPage(cms, { layout: 'embedded' })`).
+A real site passes its own `RecordAdapter` instead: see `docs/records.md`.
+
 `pnpm test:e2e` at the repository root builds this app and runs the end-to-end tests in `test/`:
-the protocol over HTTP (`e2e.test.ts`) and `/admin` in headless Chromium on desktop and on a
-phone (`admin.test.ts`).
+the protocol over HTTP (`e2e.test.ts`), `/admin` in headless Chromium on desktop and on a
+phone (`admin.test.ts`) and the record collections, also embedded (`records.test.ts`).
