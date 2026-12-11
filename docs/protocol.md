@@ -503,18 +503,37 @@ that field. It is business data saved with `updateEntry`, not an editor draft.
 restriction; a caller passes when one of its roles is in the list. Writing and deleting also
 need `read`. These are coarse rules in front of the store: the store's own permissions
 (row-level security) stay the real gate, entry by entry. A caller with no roles (a connector
-key, an editor signed in with the CMS's own login) only passes absent lists.
+key, an editor signed in with the CMS's own login) only passes absent lists. The roles of a
+host-session caller are the ones the host's `resolvePrincipal` returns (for example
+`["manager"]` or `["agent"]`).
+
+**`rowRights`** `true | false` (default false): entries read with `withPermissions` come with
+the caller's rights row by row (`can`), asked from the store ONCE per page (or once for a
+`getEntry`). Without it, `can` is the collection's rights for every entry and the store decides
+on save. Opt-in, so the extra store call is visible in the schema. A UI hint only.
+
+**`bulk`** `{ status?, fields?, delete? }`: what may be changed on many entries at once
+(`updateEntries`, `deleteEntries`). `status: true` offers online/offline on the `status` field;
+`fields: [{ field, values?, label? }]` lists boolean, select or relation fields that may be set
+in bulk (`values`: only these values, e.g. `["sold"]`); `delete: true` allows bulk delete (the
+`delete` role still applies, AI never deletes). Nothing is bulk-editable unless declared.
+
+**`preview`** `{ url }`: where an entry appears on the site, a site path (`/shop/{slug}`) or an
+`http(s)` URL; `{id}` and `{<field path>}` are replaced with the entry's URL-encoded values (an
+empty value: no link). Clients show it as a "view on the site" link.
 
 ### 7.3 Operations
 
 | Operation | Input | Result |
 |---|---|---|
 | `queryEntries` | `{ collection, search?, filters?, sort?, limit?, cursor?, withTotal?, withPermissions?, locale? }` | `{ entries: RecordEntry[], total?, next? }` |
-| `getEntry` | `{ collection, id, locale? }` | `RecordEntry` |
+| `getEntry` | `{ collection, id, locale?, withPermissions? }` | `RecordEntry` |
 | `createEntry` | `{ collection, values, locale? }` | `{ id, revision, entry: RecordEntry \| null }` |
 | `updateEntry` | `{ collection, id, values, baseRevision?, locale? }` | `{ id, revision, entry: RecordEntry \| null }` |
 | `deleteEntry` | `{ collection, id, baseRevision? }` | `{ id, deleted: true }` |
 | `entryHistory` | `{ collection, id, limit? }` | `{ entries: [{ revision?, date, op, actor, changes? }] }`, newest first (`unsupported` without store history) |
+| `updateEntries` | `{ collection, items: [{ id, baseRevision? }], values }` (1-50 items) | `BulkResult` |
+| `deleteEntries` | `{ collection, items: [{ id, baseRevision? }] }` (1-50 items) | `BulkResult` |
 
 ```ts
 type RecordValue = string | number | boolean | string[] | null;
@@ -530,13 +549,22 @@ type Filter =
   | { field: string; op: 'gte' | 'lte'; value: string | number }
   | { field: string; op: 'range'; value: { min?: string | number; max?: string | number } };
 type Sort = { field: string; dir: 'asc' | 'desc' };    // at most 3
+type BulkResult = {
+  results: Array<                                     // one per item, in the order sent
+    | { id: string; ok: true; revision?: string }      // revision: updateEntries
+    | { id: string; ok: false; code: 'conflict' | 'forbidden' | 'not_found' | 'validation_failed' | 'unauthorized' | 'internal' | …;
+        message: string; issues?: ValueIssue[]; reason?: string }
+  >;
+  succeeded: number; failed: number;
+};
 ```
 
 `describe` (v2) gives each collection its `storage` and, for record collections, the caller's
-`capabilities` (`query`, `create`, `update`, `delete`, `history`, `permissions`);
+`capabilities` (`query`, `create`, `update`, `delete`, `history`, `permissions`, `bulkUpdate`,
+`bulkDelete`);
 `capabilities.records`; `access.roles`; the v2 operation names. `listEditableFields` (v2) gives
 file collections `storage: "file"` and record collections
-`{ key, storage: "records", type: "list", label, description?, idField?, titleField?, fields, list, status?, capabilities }`
+`{ key, storage: "records", type: "list", label, description?, idField?, titleField?, fields, list, status?, bulk?, preview?, capabilities }`
 with every `list` default applied.
 
 File operations (`listEntries`, `getField`, `previewChange`, `publish`, `revert`) on a record
@@ -583,3 +611,15 @@ collection, and record operations on a file collection, are `unsupported`.
   each successful write the server calls the host's revalidation hook with
   `{ op: "createEntry" | "updateEntry" | "deleteEntry", collection, ids }`; a failed hook is
   logged and the write stays a success.
+- **Bulk changes are per entry, never atomic.** `updateEntries` accepts only the fields of the
+  `bulk` block (`field_not_editable`, `details.reason: "not_bulk"`) and their listed `values`
+  (`validation_failed`, code `option`); the values are checked once, like `updateEntry`, before
+  any write. Each item is then written on its own, in order, with its own `baseRevision`, and
+  gets its own result: `ok`, or `conflict` / `forbidden` / `not_found` / `validation_failed`
+  (with `issues`) exactly as the single operation would answer. A lost session
+  (`unauthorized`) stops the batch: the remaining items are reported `unauthorized` and not
+  tried. At most 50 items (`too_large`), each id once. The revalidation hook is called ONCE per
+  call, with `op: "updateEntries" | "deleteEntries"` and only the ids that were written (not
+  at all when none was). AI callers: `deleteEntries` is `forbidden` (`ai_cannot_delete`);
+  `updateEntries` needs `onBehalfOf` and a `baseRevision` on every item. A collection with no
+  `bulk` block (or no `bulk.delete`) answers `unsupported`.

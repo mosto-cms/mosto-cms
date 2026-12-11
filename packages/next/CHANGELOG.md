@@ -1,5 +1,12 @@
 # @mosto-cms/next
 
+## Unreleased
+
+### Patch Changes
+
+- The host's roles (`resolvePrincipal`) are matched against each record collection's `roles`;
+  the bulk operations go through the same handler.
+
 ## 0.1.0-alpha.5
 
 ### Patch Changes

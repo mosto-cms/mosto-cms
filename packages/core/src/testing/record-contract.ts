@@ -19,12 +19,16 @@
  *   - role `contributor` reads every row, but creates, updates and deletes only
  *     rows whose `owner` equals the contributor's principal id.
  *
+ * If the adapter has `permissions`, it must report that same rule per row
+ * (the cases check it). Bulk changes run through the core (`updateEntries`,
+ * `deleteEntries`) and must give one honest result per row.
+ *
  * Fixture data is fake. Nothing here talks to a network.
  */
 import { CmsError, type CmsErrorCode } from '../errors.js';
 import { createCms } from '../cms.js';
 import { createMemoryAdapter } from '../memory.js';
-import type { Ctx, Principal, Query, RecordAdapter, RecordEntry, Values } from '../records.js';
+import type { BulkItemResult, Ctx, Principal, Query, RecordAdapter, RecordEntry, RecordWriteEvent, Values } from '../records.js';
 import { defineSchema, type MostoCmsSchema, type RecordCollectionDef } from '../schema.js';
 
 export type RecordContractFixture = {
@@ -44,6 +48,8 @@ export type RecordContractSubject = {
   ctxFor?(principal: Principal): Ctx;
   /** Runs after the case (drop tables, close clients). */
   teardown?(): void | Promise<void>;
+  /** The request a core call carries for `principal`, if your adapter reads it (`ctx.request`). */
+  requestFor?(principal: Principal): Request;
 };
 
 export type RecordContractSetup = (fixture: RecordContractFixture) => RecordContractSubject | Promise<RecordContractSubject>;
@@ -107,6 +113,8 @@ const contractSchema = defineSchema({
       },
       status: { field: 'published', published: true, draft: false },
       roles: { read: ['editor', 'contributor'], write: ['editor', 'contributor'], delete: ['editor', 'contributor'] },
+      rowRights: true,
+      bulk: { status: true, fields: [{ field: 'category' }, { field: 'owner' }], delete: true },
     },
   ],
 }) satisfies MostoCmsSchema;
@@ -206,6 +214,8 @@ export function recordAdapterContract(setup: RecordContractSetup): RecordContrac
   const test = (name: string, fn: (t: Harness) => Promise<void>) => cases.push([name, fn]);
 
   type Harness = {
+    /** The request a core call carries for `principal` (setups whose adapter reads the request). */
+    request?: (principal: Principal) => Request;
     fx: RecordContractFixture;
     a: RecordAdapter;
     c: RecordCollectionDef;
@@ -397,6 +407,102 @@ export function recordAdapterContract(setup: RecordContractSetup): RecordContrac
     ok(res.revision !== e.revision, 'AI update on behalf of a person works');
   });
 
+  /* per-row rights and bulk changes */
+  const OWN = ['item-01', 'item-03', 'item-06', 'item-07']; // owner contributor-1
+  const coreFor = (t: Harness, principal: Principal, adapter: RecordAdapter = t.a) => {
+    const events: RecordWriteEvent[] = [];
+    const cms = createCms({
+      schema: t.fx.schema,
+      adapter: createMemoryAdapter(),
+      protocol: 'mosto-cms/2',
+      records: adapter,
+      principal,
+      ...(t.request ? { request: t.request(principal) } : {}),
+      revalidate: (e) => void events.push(e),
+    });
+    return { cms, events };
+  };
+  const statusOf = (r: BulkItemResult) => (r.ok ? 'ok' : r.code);
+
+  test('permissions (when the adapter has it): the store rule per row, for a whole page', async (t) => {
+    if (!t.a.permissions) return;
+    const all = t.fx.rows.map((r) => r.id);
+    const mine = await t.a.permissions(t.c, all, t.ag);
+    for (const id of all) {
+      const own = OWN.includes(id);
+      eq(Boolean(mine[id]?.update), own, `contributor update right on ${id}`);
+      eq(Boolean(mine[id]?.remove), own, `contributor remove right on ${id}`);
+    }
+    const theirs = await t.a.permissions(t.c, all, t.m);
+    ok(all.every((id) => theirs[id]?.update === true && theirs[id]?.remove === true), 'editor may change every row');
+    const unknown = await t.a.permissions(t.c, ['item-404'], t.m);
+    ok(!unknown['item-404']?.update && !unknown['item-404']?.remove, 'no rights on an unknown id');
+  });
+
+  test('core rights: queryEntries asks the adapter at most once per page; the answer matches the store', async (t) => {
+    let calls = 0;
+    const counted: RecordAdapter = { ...wrap(t.a), ...(t.a.permissions ? { permissions: (...args) => (calls++, (t.a.permissions as NonNullable<RecordAdapter['permissions']>)(...args)) } : {}) };
+    const { cms } = coreFor(t, t.fx.principals.contributor, counted);
+    const page = await cms.queryEntries({ collection: 'items', withPermissions: true, limit: 8, sort: [{ field: 'title', dir: 'asc' }] });
+    ok(calls <= 1, `one permissions call per page, got ${calls}`);
+    for (const e of page.entries) {
+      const own = OWN.includes(e.id);
+      if (t.a.permissions) eq(e.can, { update: own, remove: own }, `can of ${e.id}`);
+      else eq(e.can, { update: true, remove: true }, `can of ${e.id} without per-row rights`);
+    }
+    const one = await cms.getEntry({ collection: 'items', id: 'item-02', withPermissions: true });
+    eq(one.can, t.a.permissions ? { update: false, remove: false } : { update: true, remove: true }, 'getEntry rights');
+  });
+
+  test('core bulk: updateEntries gives one result per row (ok, forbidden, conflict, not_found) and one revalidation', async (t) => {
+    const { cms, events } = coreFor(t, t.fx.principals.contributor);
+    const r1 = (await t.row('item-01')) as RecordEntry;
+    const r2 = (await t.row('item-02')) as RecordEntry;
+    const r3 = (await t.row('item-03')) as RecordEntry;
+    await t.a.update(t.c, 'item-03', { stock: 42 }, t.m); // moves item-03: its revision in the batch is stale
+    const res = await cms.updateEntries({
+      collection: 'items',
+      items: [
+        { id: 'item-01', baseRevision: r1.revision },
+        { id: 'item-02', baseRevision: r2.revision },
+        { id: 'item-03', baseRevision: r3.revision },
+        { id: 'item-404' },
+      ],
+      values: { published: false },
+    });
+    eq(res.results.map((r) => [r.id, statusOf(r)]), [['item-01', 'ok'], ['item-02', 'forbidden'], ['item-03', 'conflict'], ['item-404', 'not_found']], 'results');
+    eq([res.succeeded, res.failed], [1, 3], 'counts');
+    const a1 = (await t.row('item-01')) as RecordEntry;
+    eq(a1.values.published, false, 'item-01 written');
+    ok(a1.revision !== r1.revision, 'item-01 revision moved');
+    eq((res.results[0] as { revision?: string }).revision, a1.revision, 'new revision returned');
+    const a2 = (await t.row('item-02')) as RecordEntry;
+    eq([a2.values.published, a2.revision], [true, r2.revision], 'item-02 untouched (refused rows never look saved)');
+    eq((await t.row('item-03'))?.values.published, false, 'item-03 still at its own value');
+    eq(events, [{ op: 'updateEntries', collection: 'items', ids: ['item-01'] }], 'one revalidation, written ids only');
+  });
+
+  test('core bulk: reassign a relation and set a select, rows of others refused per row', async (t) => {
+    const { cms } = coreFor(t, t.fx.principals.editor);
+    const res = await cms.updateEntries({ collection: 'items', items: [{ id: 'item-02' }, { id: 'item-04' }], values: { owner: 'contributor-1', category: 'games' } });
+    eq(res.results.map(statusOf), ['ok', 'ok'], 'editor reassigns');
+    sameValues(await t.row('item-04'), { owner: 'contributor-1', category: 'games' }, 'item-04');
+    const { cms: asContributor } = coreFor(t, t.fx.principals.contributor);
+    const back = await asContributor.updateEntries({ collection: 'items', items: [{ id: 'item-04' }, { id: 'item-05' }], values: { owner: 'contributor-2' } });
+    // item-04 is now theirs but handing it to someone else breaks the rule (WITH CHECK): forbidden; item-05 is not theirs.
+    eq(back.results.map(statusOf), ['forbidden', 'forbidden'], 'contributor cannot give rows away or take others');
+    eq((await t.row('item-04'))?.values.owner, 'contributor-1', 'item-04 kept');
+  });
+
+  test('core bulk: deleteEntries per row; refused rows stay; one revalidation', async (t) => {
+    const { cms, events } = coreFor(t, t.fx.principals.contributor);
+    const res = await cms.deleteEntries({ collection: 'items', items: [{ id: 'item-06' }, { id: 'item-04' }, { id: 'item-404' }] });
+    eq(res.results.map((r) => [r.id, statusOf(r)]), [['item-06', 'ok'], ['item-04', 'forbidden'], ['item-404', 'not_found']], 'results');
+    eq(await t.row('item-06'), null, 'item-06 deleted');
+    ok(await t.row('item-04'), 'item-04 kept');
+    eq(events, [{ op: 'deleteEntries', collection: 'items', ids: ['item-06'] }], 'one revalidation');
+  });
+
   return cases.map(([name, fn]) => ({
     name,
     run: async () => {
@@ -410,6 +516,7 @@ export function recordAdapterContract(setup: RecordContractSetup): RecordContrac
       const q = (partial: Partial<Query> = {}, ctx: Ctx = m) =>
         a.query(c, { filters: [], sort: [{ field: 'title', dir: 'asc' }], limit: 25, ...partial }, ctx);
       const t: Harness = {
+        ...(subject.requestFor ? { request: subject.requestFor } : {}),
         fx,
         a,
         c,
@@ -426,6 +533,18 @@ export function recordAdapterContract(setup: RecordContractSetup): RecordContrac
       }
     },
   }));
+}
+
+/** The adapter's methods without `permissions` (for wrappers that add their own). */
+function wrap(inner: RecordAdapter): RecordAdapter {
+  return {
+    name: inner.name,
+    query: (...a) => inner.query(...a),
+    get: (...a) => inner.get(...a),
+    create: (...a) => inner.create(...a),
+    update: (...a) => inner.update(...a),
+    remove: (...a) => inner.remove(...a),
+  };
 }
 
 /** Wraps an adapter to count write calls (to prove the core refused before calling it). */

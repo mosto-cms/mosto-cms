@@ -27,6 +27,9 @@ import {
   normalizeQuery,
   recordTitle,
   validateRecordValues,
+  type BulkItem,
+  type BulkItemResult,
+  type BulkResult,
   type Ctx,
   type Principal,
   type QueryInput,
@@ -35,13 +38,16 @@ import {
   type RecordHistoryEntry,
   type RecordRights,
   type RecordWriteEvent,
+  type ValueIssue,
   type Values,
 } from './records.js';
 import {
   getCollection,
   isFileCollection,
   isRecordCollection,
+  MAX_BULK_ITEMS,
   mediaConfig,
+  recordBulkConfig,
   recordListConfig,
   resolveField,
   SCHEMA_VERSION,
@@ -51,8 +57,10 @@ import {
   type FieldDef,
   type FileCollectionDef,
   type MostoCmsSchema,
+  type NormalizedBulkConfig,
   type NormalizedListConfig,
   type RecordCollectionDef,
+  type RecordPreviewConfig,
   type RecordStatusMapping,
   type ResolvedField,
 } from './schema.js';
@@ -142,7 +150,12 @@ export type RecordCapabilities = {
   update: boolean;
   delete: boolean;
   history: boolean;
+  /** Entries come with per-row rights (`withPermissions`): the schema opts in (`rowRights`) and the adapter can tell. */
   permissions: boolean;
+  /** `updateEntries`: the schema declares bulk changes and the caller may write. */
+  bulkUpdate: boolean;
+  /** `deleteEntries`: the schema allows bulk delete and the caller may delete (never AI). */
+  bulkDelete: boolean;
 };
 
 export type DescribeResult = {
@@ -194,6 +207,10 @@ export type RecordCollectionInfo = {
   fields: FieldDef[];
   list: NormalizedListConfig;
   status?: RecordStatusMapping;
+  /** Bulk changes this collection declares (absent: none). */
+  bulk?: NormalizedBulkConfig;
+  /** Link template of an entry on the public site. */
+  preview?: RecordPreviewConfig;
   capabilities: RecordCapabilities;
 };
 
@@ -204,6 +221,8 @@ export const RECORD_OPERATIONS = [
   'updateEntry',
   'deleteEntry',
   'entryHistory',
+  'updateEntries',
+  'deleteEntries',
 ] as const;
 
 export const OPERATIONS = [
@@ -378,14 +397,18 @@ export function createCms(options: CmsOptions) {
 
   function recordCapabilities(c: RecordCollectionDef): RecordCapabilities {
     const write = access.write && roleAllows(c, 'write');
+    // AI never deletes, whatever its scope.
+    const del = write && roleAllows(c, 'delete') && access.actor !== 'ai';
+    const bulk = recordBulkConfig(c);
     return {
       query: true,
       create: write,
       update: write,
-      // AI never deletes, whatever its scope.
-      delete: write && roleAllows(c, 'delete') && access.actor !== 'ai',
+      delete: del,
       history: typeof records?.history === 'function',
-      permissions: typeof records?.permissions === 'function',
+      permissions: c.rowRights === true && typeof records?.permissions === 'function',
+      bulkUpdate: write && Boolean(bulk && (bulk.status || bulk.fields.length > 0)),
+      bulkDelete: del && Boolean(bulk?.delete),
     };
   }
 
@@ -466,6 +489,8 @@ export function createCms(options: CmsOptions) {
           fields: c.fields,
           list: recordListConfig(c),
           ...(c.status ? { status: c.status } : {}),
+          ...(recordBulkConfig(c) ? { bulk: recordBulkConfig(c) as NormalizedBulkConfig } : {}),
+          ...(c.preview ? { preview: { url: c.preview.url } } : {}),
           capabilities: recordCapabilities(c),
         };
       }
@@ -836,6 +861,33 @@ export function createCms(options: CmsOptions) {
     }
   }
 
+  /**
+   * `can` on each entry: the collection's rights for this caller (roles, write
+   * scope, AI rules), narrowed row by row when the schema opts in (`rowRights`)
+   * and the adapter can tell: ONE `permissions` call for all the entries. An
+   * entry the adapter leaves out gets no rights. A UI hint only: every write is
+   * still checked by the store.
+   */
+  async function addRights(c: RecordCollectionDef, store: RecordAdapter, entries: RecordEntry[]): Promise<void> {
+    if (entries.length === 0) return;
+    const caps = recordCapabilities(c);
+    let rights: Record<string, RecordRights> | null = null;
+    if (caps.permissions && (caps.update || caps.delete)) {
+      try {
+        const got = await store.permissions?.(c, entries.map((e) => e.id), recordCtx(), structuredClone(entries));
+        rights = got && typeof got === 'object' ? got : {};
+      } catch (err) {
+        if (err instanceof CmsError && err.code === 'unauthorized') throw err;
+        // A hint only: fall back to the collection's rights; the store still decides every write.
+        console.warn('[mosto-cms] per-row rights failed, showing the collection rights:', err instanceof Error ? err.message : err);
+      }
+    }
+    for (const e of entries) {
+      const r = rights ? rights[e.id] : { update: true, remove: true };
+      e.can = { update: caps.update && r?.update === true, remove: caps.delete && r?.remove === true };
+    }
+  }
+
   /** The saved entry, for the caller's form. Null if it cannot be read back (the write still stands). */
   async function readBack(c: RecordCollectionDef, store: RecordAdapter, id: string, locale: string): Promise<RecordEntry | null> {
     try {
@@ -856,17 +908,7 @@ export function createCms(options: CmsOptions) {
     const res = await store.query(c, query, recordCtx());
     if (!res || !Array.isArray(res.entries)) str(undefined, 'query result');
     const entries = res.entries.map((e) => cleanEntry(c, e, locale));
-    if (withPermissions && entries.length > 0) {
-      const caps = recordCapabilities(c);
-      let rights: Record<string, RecordRights> = {};
-      if ((caps.update || caps.delete) && store.permissions) {
-        rights = await store.permissions(c, entries.map((e) => e.id), recordCtx());
-      }
-      for (const e of entries) {
-        const r = store.permissions ? rights[e.id] : { update: true, remove: true };
-        e.can = { update: caps.update && Boolean(r?.update), remove: caps.delete && Boolean(r?.remove) };
-      }
-    }
+    if (withPermissions) await addRights(c, store, entries);
     return {
       entries,
       ...(typeof res.total === 'number' && Number.isInteger(res.total) && res.total >= 0 ? { total: res.total } : {}),
@@ -874,11 +916,13 @@ export function createCms(options: CmsOptions) {
     };
   }
 
-  async function getEntry(input: { collection: string; id: string; locale?: string }): Promise<RecordEntry> {
+  async function getEntry(input: { collection: string; id: string; locale?: string; withPermissions?: boolean }): Promise<RecordEntry> {
     const { c, store } = recordCollectionOrThrow(input.collection);
     const raw = await store.get(c, input.id, recordCtx());
     if (!raw) throw new CmsError('not_found', `no entry "${input.id}" in "${c.key}"`);
-    return cleanEntry(c, raw, input.locale ?? defaultLocale);
+    const entry = cleanEntry(c, raw, input.locale ?? defaultLocale);
+    if (input.withPermissions) await addRights(c, store, [entry]);
+    return entry;
   }
 
   async function createEntry(input: { collection: string; values: Values; locale?: string }): Promise<{
@@ -946,6 +990,135 @@ export function createCms(options: CmsOptions) {
     };
   }
 
+  /* ------------------------------ bulk (v2) ------------------------------ */
+
+  /** The items of a bulk call: 1-50 distinct ids, each with the revision the caller read (AI: required). */
+  function bulkItems(raw: unknown): BulkItem[] {
+    if (!Array.isArray(raw) || raw.length === 0) throw new CmsError('bad_request', 'input.items must be a non-empty array of { id, baseRevision? }');
+    if (raw.length > MAX_BULK_ITEMS) {
+      throw new CmsError('too_large', `at most ${MAX_BULK_ITEMS} entries per bulk call`, { max: MAX_BULK_ITEMS });
+    }
+    const seen = new Set<string>();
+    return raw.map((it, i) => {
+      const item = it as { id?: unknown; baseRevision?: unknown } | null;
+      if (item == null || typeof item !== 'object' || typeof item.id !== 'string' || item.id.length === 0) {
+        throw new CmsError('bad_request', `input.items[${i}].id must be a non-empty string`);
+      }
+      if (item.baseRevision !== undefined && (typeof item.baseRevision !== 'string' || item.baseRevision.length === 0)) {
+        throw new CmsError('bad_request', `input.items[${i}].baseRevision must be a non-empty string`);
+      }
+      if (seen.has(item.id)) throw new CmsError('bad_request', `input.items: "${item.id}" is named twice`);
+      seen.add(item.id);
+      if (access.actor === 'ai' && item.baseRevision === undefined) {
+        throw new CmsError('bad_request', 'an AI bulk update must send the baseRevision it read for every entry');
+      }
+      return item.baseRevision !== undefined ? { id: item.id, baseRevision: item.baseRevision } : { id: item.id };
+    });
+  }
+
+  /** A failure of one entry, with nothing of the store's own wording unless it is a typed CmsError. */
+  function itemFailure(id: string, err: unknown): BulkItemResult {
+    if (!(err instanceof CmsError)) return { id, ok: false, code: 'internal', message: 'the store failed on this entry' };
+    const issues = err.code === 'validation_failed' && Array.isArray(err.details?.issues) ? (err.details.issues as ValueIssue[]) : undefined;
+    const reason = typeof err.details?.reason === 'string' ? err.details.reason : undefined;
+    return { id, ok: false, code: err.code, message: err.message, ...(issues ? { issues } : {}), ...(reason ? { reason } : {}) };
+  }
+
+  /**
+   * Run one write per item, in order, never atomically: each entry succeeds
+   * or fails on its own (its revision, its permission, the zero-row rule).
+   * A lost session stops the batch (the rest is reported `unauthorized`,
+   * nothing more is tried). One revalidation with the ids that were written.
+   */
+  async function runBulk(
+    c: RecordCollectionDef,
+    op: 'updateEntries' | 'deleteEntries',
+    items: BulkItem[],
+    write: (item: BulkItem) => Promise<string | undefined>,
+  ): Promise<BulkResult> {
+    const results: BulkItemResult[] = [];
+    let stop: BulkItemResult | null = null;
+    for (const item of items) {
+      if (stop) {
+        results.push({ ...stop, id: item.id } as BulkItemResult);
+        continue;
+      }
+      try {
+        const revision = await write(item);
+        results.push(revision !== undefined ? { id: item.id, ok: true, revision } : { id: item.id, ok: true });
+      } catch (err) {
+        const failure = itemFailure(item.id, err);
+        results.push(failure);
+        if (!failure.ok && failure.code === 'unauthorized') stop = failure;
+      }
+    }
+    const written = results.filter((r) => r.ok).map((r) => r.id);
+    if (written.length > 0) await afterRecordWrite({ op, collection: c.key, ids: written });
+    return { results, succeeded: written.length, failed: results.length - written.length };
+  }
+
+  /**
+   * Set the same values on up to 50 entries. Only the fields the schema's
+   * `bulk` block declares (and only its `values`, when listed); the values are
+   * checked once, before any write, exactly as for `updateEntry`.
+   */
+  async function updateEntries(input: { collection: string; items: BulkItem[]; values: Values }): Promise<BulkResult> {
+    const { c, store } = recordCollectionOrThrow(input.collection);
+    requireRecordWrite(c);
+    const bulk = recordBulkConfig(c);
+    if (!bulk || (!bulk.status && bulk.fields.length === 0)) {
+      throw new CmsError('unsupported', `"${c.key}" declares no bulk changes`);
+    }
+    const items = bulkItems(input.items);
+    if (input.values == null || typeof input.values !== 'object' || Array.isArray(input.values)) {
+      throw new CmsError('bad_request', 'input.values must be an object');
+    }
+    for (const path of Object.keys(input.values)) {
+      const isStatus = bulk.status && c.status?.field === path;
+      if (!isStatus && !bulk.fields.some((f) => f.field === path)) {
+        throw new CmsError('field_not_editable', `"${path}" of "${c.key}" cannot be changed in bulk`, { collection: c.key, path, reason: 'not_bulk' });
+      }
+    }
+    const values = validateRecordValues(c, input.values, { mode: 'update', actor: access.actor });
+    if (Object.keys(values).length === 0) throw new CmsError('bad_request', 'no values given');
+    const issues: ValueIssue[] = [];
+    for (const [path, v] of Object.entries(values)) {
+      const allowed = c.status?.field === path ? [c.status.published, c.status.draft] : bulk.fields.find((f) => f.field === path)?.values;
+      if (allowed && !allowed.includes(v as string | boolean)) {
+        issues.push({ path, code: 'option', message: `cannot be set to ${JSON.stringify(v)} in bulk` });
+      }
+    }
+    if (issues.length > 0) {
+      throw new CmsError('validation_failed', `invalid bulk values for "${c.key}": ${issues.map((i) => `${i.path} ${i.message}`).join('; ')}`, {
+        collection: c.key,
+        issues,
+      });
+    }
+    return runBulk(c, 'updateEntries', items, async (item) => {
+      const res = await store.update(c, item.id, values, recordCtx(item.baseRevision !== undefined ? { baseRevision: item.baseRevision } : undefined));
+      // Written even if the adapter's answer is odd: report it as done (retrying would write twice).
+      return typeof res?.revision === 'string' && res.revision ? res.revision : undefined;
+    });
+  }
+
+  /** Delete up to 50 entries, one by one. People only: AI never deletes. */
+  async function deleteEntries(input: { collection: string; items: BulkItem[] }): Promise<BulkResult> {
+    if (access.actor === 'ai') {
+      throw new CmsError('forbidden', 'AI callers cannot delete entries', { reason: 'ai_cannot_delete' });
+    }
+    const { c, store } = recordCollectionOrThrow(input.collection);
+    requireRecordWrite(c);
+    if (!roleAllows(c, 'delete')) {
+      throw new CmsError('forbidden', `your role may not delete entries of "${c.key}"`, { reason: 'role' });
+    }
+    if (!recordBulkConfig(c)?.delete) throw new CmsError('unsupported', `"${c.key}" does not allow deleting in bulk`);
+    const items = bulkItems(input.items);
+    return runBulk(c, 'deleteEntries', items, async (item) => {
+      await store.remove(c, item.id, recordCtx(item.baseRevision !== undefined ? { baseRevision: item.baseRevision } : undefined));
+      return undefined;
+    });
+  }
+
   /** Adapter failures that are not CmsErrors become `internal`, like every other failure. */
   function guarded<A extends unknown[], R>(fn: (...args: A) => Promise<R>): (...args: A) => Promise<R> {
     return async (...args) => {
@@ -976,5 +1149,7 @@ export function createCms(options: CmsOptions) {
     updateEntry: guarded(updateEntry),
     deleteEntry: guarded(deleteEntry),
     entryHistory: guarded(entryHistory),
+    updateEntries: guarded(updateEntries),
+    deleteEntries: guarded(deleteEntries),
   };
 }

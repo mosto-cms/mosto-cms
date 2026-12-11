@@ -10,6 +10,9 @@
  * - MOSTO_CMS_DEMO_RECORDS=1 turns on the shop's record collections (products
  *   and categories) with an in-memory demo store, reset on every restart. A
  *   real site passes its own RecordAdapter here (docs/records.md).
+ * - MOSTO_CMS_DEMO_ROLES=1 (DEMO ONLY, with the demo records) lets a cookie
+ *   pick a pretend "manager" or "contributor" (lib/demo-roles.ts), to show
+ *   per-row rights and bulk changes. Never in a real site.
  */
 import { createFsAdapter } from '@mosto-cms/adapter-fs';
 import { githubAdapterFromEnv } from '@mosto-cms/adapter-github';
@@ -18,6 +21,7 @@ import { createContentReader, defineMostoCms, fsSource, githubSourceFromEnv } fr
 import home from './content/home.json';
 import products from './content/products.json';
 import { demoRecords } from './lib/demo-records';
+import { demoPrincipal } from './lib/demo-roles';
 import schema from './mosto-cms.schema.json';
 
 /** Where content/ lives on disk (the e2e tests point it at a temporary copy). */
@@ -27,6 +31,7 @@ export const cms = defineMostoCms({
   schema,
   adapter: (env) => githubAdapterFromEnv(env) ?? createFsAdapter({ root: contentRoot(), git: env.MOSTO_CMS_FS_GIT === '1' }),
   ...(process.env.MOSTO_CMS_DEMO_RECORDS === '1' ? { records: { adapter: () => demoRecords() } } : {}),
+  ...(process.env.MOSTO_CMS_DEMO_RECORDS === '1' && process.env.MOSTO_CMS_DEMO_ROLES === '1' ? { auth: { resolvePrincipal: demoPrincipal } } : {}),
   admin: {
     pages: [
       { path: '/', label: 'Home (English)' },

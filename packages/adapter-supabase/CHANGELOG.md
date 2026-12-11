@@ -1,5 +1,14 @@
 # @mosto-cms/adapter-supabase
 
+## Unreleased
+
+### Patch Changes
+
+- Row rights: `rights` is a rule on the row, a database probe `{ rpc, args? }` (one request
+  per page, answers the editable ids or `{ id, update, remove }` rows) or a probe plus a rule
+  `{ rpc, args?, rule, fields? }` (`fields`: what the rule reads, no re-read when the list has them); never one request per row, never a service key. The fake client
+  supports `rpc` (`functions`). Bulk changes use the existing zero-row rule per entry.
+
 ## 0.1.0-alpha.5
 
 ### Patch Changes

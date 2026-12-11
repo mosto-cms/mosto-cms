@@ -84,7 +84,9 @@
         "sort": { "fields": ["en.name", "price", "stock"], "default": { "field": "en.name", "dir": "asc" } },
         "pageSize": 10
       },
-      "status": { "field": "online", "published": true, "draft": false }
+      "status": { "field": "online", "published": true, "draft": false },
+      "rowRights": true,
+      "bulk": { "status": true, "fields": [{ "field": "kind" }, { "field": "category" }], "delete": true }
     }
   ]
 }
