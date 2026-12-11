@@ -21,7 +21,7 @@ and the protocol are the same for every store; the adapter only talks to the sto
 | Field kinds | text, multiline, image, video, url, list, imageList | the same, plus number, boolean, select, date, relation |
 | Lists | every entry (`listEntries`) | search, filters, sort, cursor pages (`queryEntries`) |
 | Permissions | the caller's scope | the scope, the collection's `roles`, and the store's own rules (row-level security) |
-| History | git history, `revert` | the store's audit trail, if any (`entryHistory`) |
+| History | git history, `revert` | the store's audit trail: who, when, before and after (`entryHistory`, section 8) |
 | Clients | `mosto-cms/1` and `/2` | `mosto-cms/2` only |
 
 The full specification is section 7 of [`protocol.md`](protocol.md). Everything below uses fake
@@ -230,7 +230,8 @@ interface RecordAdapter {
   update(c, id, values: Values, ctx & { baseRevision? }): Promise<{ revision: string }>;
   remove(c, id, ctx & { baseRevision? }): Promise<void>;
   permissions?(c, ids, ctx, entries?): Promise<Record<string, { update: boolean; remove: boolean }>>;   // for the UI, once per page
-  history?(c, id, ctx & { limit }): Promise<RecordHistoryEntry[]>;                            // an audit trail
+  history?(c, id, ctx & { limit, cursor? }): Promise<RecordHistoryEntry[] | { entries, next? }>; // an audit trail (section 8)
+  hasHistory?(c): boolean;                                                                     // which collections keep one
 }
 ```
 
@@ -601,3 +602,120 @@ await cms.updateEntries({
 `"preview": { "url": "/shop/{id}" }` gives every entry a link to its page on the site (`{id}`
 and `{<field path>}` are replaced, URL-encoded). The admin shows it for online entries only.
 
+---
+
+## 8. Record history
+
+A record collection has no git history: a wrong edit, a bulk change or an AI change is live at
+once. The record history answers "who changed what, when, and what was there before", one
+entry per successful write, and lets a person copy an earlier value back (the admin's **Use
+this value**, then Save: never a silent revert).
+
+### 8.1 What is recorded
+
+After **every successful write** the adapter stores one entry; a refused write (`forbidden`,
+`conflict`, `not_found`, `validation_failed`, AI delete) stores **nothing**.
+
+| `op` | When | Values |
+|---|---|---|
+| `create` | `createEntry` | `after` = the fields given, as the store saved them |
+| `update` | `updateEntry`, each written item of `updateEntries` | ONLY the fields whose value changed, `before` and `after` |
+| `delete` | `deleteEntry`, each deleted item of `deleteEntries` | `before` = the row's fields, `after` none |
+| `media_upload`, `media_reorder`, `media_alt`, `media_remove` | photo actions | a summary: photo ids, the description before/after, the order before/after. Never file bytes or paths |
+
+Every entry carries: the date, the actor (`id`, the e-mail or name **at the time**, `ai: true`
+for an AI write with `onBehalfOf` = the person it acted for: the core refuses AI writes
+without it), the record's `revision` after the write (photo actions do not move it), and the
+`batchId` shared by every entry of one bulk call (the admin says "changed together with N
+other records").
+
+- **`redact`**: field paths whose values are never stored. The entry still names the field
+  ("changed"), with `redacted: true` and no values.
+- **Long strings** are cut at 2,000 characters (`maxStringLength`) and marked `truncated: true`:
+  shown, never restorable with "Use this value".
+- Before snapshots cost **one extra read per write** (one `in()` read per bulk call), never one
+  per field.
+
+### 8.2 Who passes what: `ctx.audit`
+
+The core gives the adapter, on every write call, `ctx.audit`:
+
+```ts
+type WriteAudit = {
+  actor: 'human' | 'ai';
+  actorId: string;        // the principal id
+  actorLabel: string;     // e-mail, else name, else id, at the time of the write
+  via: 'host-session' | 'editor-session' | 'key';
+  onBehalfOf?: string;    // always set for AI writes
+  batchId?: string;       // the same for every item of one updateEntries / deleteEntries call
+  batchIds?: string[];    // every id of that call (read all "before" rows at once)
+};
+```
+
+and `ctx.warn(code)`. `auditOf(ctx)` (core) returns `ctx.audit`, or builds it from
+`ctx.principal` when the adapter is called directly. The shared helpers `historyDiff`,
+`mediaHistoryDiff`, `historyChanges`, `readMediaHistory` and `storedHistoryValue` apply the
+rules above (only changed fields, redact markers `{ "$redacted": true }`, cut strings
+`{ "$truncated": true, "value", "length" }`), so every store behaves the same.
+
+### 8.3 The failure policy: `history_failed`
+
+The entry is written AFTER the write succeeded. If storing it fails, the write is **not
+undone** and **not reported as failed** (it happened): the operation's result carries
+`warnings: ["history_failed"]` (on each item of a bulk call, and in the call's `warnings`), and
+the adapter logs the raw error (`onError` for the Supabase adapter, op `historyWrite`).
+Clients may show it ("Saved, but the history could not be recorded"); monitor it on the
+server.
+
+### 8.4 Reading it: `entryHistory`
+
+```ts
+await cms.entryHistory({ collection: 'products', id: 'p-1', limit: 50, cursor });
+// { entries: RecordHistoryEntry[] (newest first), next?: string }
+
+type RecordHistoryEntry = {
+  id?: string;
+  date: string;                                   // ISO 8601
+  op: 'create' | 'update' | 'delete' | 'media_upload' | 'media_reorder' | 'media_alt' | 'media_remove';
+  actor: { id?, email?, name?, label?, via?, ai?: boolean, onBehalfOf? };
+  revision?: string;
+  changes?: Array<{ path; before; after; truncated?: true; redacted?: true }>;  // field ops
+  media?: { field; ids; alt?: { before, after }; order?: { before, after } }; // photo ops
+  batchId?: string;
+  batchSize?: number;                             // records of that bulk call the caller can see
+};
+```
+
+`mosto-cms/2` only. `limit` 1-100 (default 50); `cursor` = the `next` of the previous page.
+The caller needs the collection's **read** role and must be able to read the entry (the core
+asks the adapter's `get` first: an entry the store hides is `not_found`), so a row someone may
+read but not change still shows its history. The store's own rules on the history decide the
+rest (the Supabase example lets managers read every row of their scope). The fence applies:
+changes to undeclared fields and photo actions on undeclared galleries are dropped.
+`unsupported` when the adapter keeps no history (`describe` → `capabilities.history: false`,
+also per collection with `hasHistory(c)`).
+
+### 8.5 For adapter authors
+
+`history(c, id, ctx & { limit, cursor? })` returns `RecordHistoryEntry[]` or
+`{ entries, next? }`; `hasHistory?(c)` says which collections keep one. Write the entry with
+the caller's own identity, after the write, never on a refusal; call `ctx.warn('history_failed')`
+when it cannot be stored. Test it with the history contract:
+
+```ts
+import { describe, it } from 'vitest';
+import { runRecordHistoryContract } from '@mosto-cms/core/testing';
+
+runRecordHistoryContract(
+  // The media contract fixture (items + photos, same access rule) plus `fixture.history`:
+  // build your adapter with that history configuration (redact ['stock'], strings cut at 200).
+  async (fixture) => ({ adapter: myAdapter(fixture), failNextHistory: () => failNextInsert() }),
+  { describe, it },
+);
+```
+
+`createMemoryRecordAdapter` keeps a history by default (`history: { redact?, maxStringLength?,
+seed? }`, or `false`; `failNextHistory()` and `historyOf()` for tests). The Supabase adapter's
+`history` option and a generic SQL table with row-level security:
+[`packages/adapter-supabase/README.md`](../packages/adapter-supabase/README.md#record-history)
+and [`docs/sql/record-history.sql`](sql/record-history.sql).

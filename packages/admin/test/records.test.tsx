@@ -133,6 +133,9 @@ function makeRecords(): void {
     // Like row-level security: the archived product refuses changes.
     canWrite: (_c, row) => row.id !== 'p-8',
     newId: (c, n) => `${c.key === 'products' ? 'p' : 'c'}-new-${n}`,
+    history: {
+      seed: { products: { 'p-8': [{ id: 'h-0', date: '2026-02-01T10:00:00.000Z', op: 'update', actor: { label: 'maria@example.com' }, changes: [{ path: 'price', before: 120, after: 99 }] }] } },
+    },
   });
   // A store constraint the schema cannot express: product names are unique.
   const { permissions: _hints, ...rest } = memory;
@@ -831,6 +834,131 @@ describe('selection and bulk changes', () => {
     expect(dialogTitle()).toBe('Eliminare 1 elemento?');
     await click($('[data-testid=mc-dialog-confirm]'));
     expect($('.mc-toast')?.textContent).toBe('1 elemento eliminato.');
+  });
+});
+
+describe('record history in the form', () => {
+  const panel = () => $('[data-testid=mc-record-history]');
+  const entries = () => $$('[data-testid=mc-history-entry]');
+  const rowsOf = (entry: Element) =>
+    [...entry.querySelectorAll('tbody tr')].map((tr) => [...tr.querySelectorAll('th,td')].map((c) => (c.textContent ?? '').trim()));
+  const priceInput = () => field('Price') as HTMLInputElement;
+
+  it('shows who changed what and when, newest first; "Use this value" puts the old value in the form, unsaved', async () => {
+    await openProducts();
+    await openRow('Blue lamp');
+    expect(panel()?.querySelector('h2')?.textContent).toBe('History');
+    expect(panel()?.textContent).toContain('No changes recorded yet.');
+    await type(priceInput(), '55');
+    await click($('[data-testid=mc-record-save]'));
+    expect(entries()).toHaveLength(1);
+    const e = entries()[0]!;
+    expect(e.getAttribute('data-op')).toBe('update');
+    expect(e.querySelector('.mc-rh-op')?.textContent).toBe('Changed');
+    expect(e.querySelector('.mc-rh-who')?.textContent).toBe('anna@example.com');
+    expect(e.querySelector('time')?.textContent).toBe('just now');
+    expect(e.querySelector('time')?.getAttribute('title')).toMatch(/\d{4}/);
+    expect(rowsOf(e)).toEqual([['Price', '49.9', '55', 'Use this value']]);
+    expect(e.querySelector('[data-testid=mc-history-ai]')).toBeNull();
+    expect(e.querySelector('[data-testid=mc-history-batch]')).toBeNull();
+
+    await click(e.querySelector('[data-testid=mc-history-use]'));
+    expect(priceInput().value).toBe('49.9');
+    expect(document.activeElement).toBe(priceInput());
+    expect($('.mc-dirty')?.textContent).toBe('Unsaved changes');
+    expect($('.mc-toast')?.textContent).toBe('Price: the earlier value is in the form. Check it, then Save.');
+    // Nothing was written: the person reviews, then saves.
+    expect(opsOf('updateEntry')).toHaveLength(1);
+    expect(entries()[0]!.querySelector('.mc-rh-use')?.textContent).toBe('In the form');
+    await click($('[data-testid=mc-record-save]'));
+    expect(opsOf('updateEntry')).toHaveLength(2);
+    expect(entries().map((x) => rowsOf(x)[0]?.slice(1, 3))).toEqual([
+      ['55', '49.9'],
+      ['49.9', '55'],
+    ]);
+  });
+
+  it('an AI change carries a badge with the person it acted for; relation values show titles', async () => {
+    const ctx = { principal: { id: 'k-1', email: '', name: 'Assistant', roles: [], via: 'key' as const, access: { write: true, actor: 'ai' as const }, onBehalfOf: 'anna@example.com' } };
+    const products = schema.collections.find((c) => c.key === 'products') as unknown as Parameters<RecordAdapter['update']>[0];
+    await memory.update(products, 'p-4', { category: 'c-3', stock: 9 }, ctx);
+    await openProducts();
+    await openRow('Bar stool');
+    const e = entries()[0]!;
+    expect(e.querySelector('[data-testid=mc-history-ai]')?.textContent).toBe('AI on behalf of anna@example.com');
+    expect(e.querySelector('.mc-rh-who')?.textContent).toBe('Assistant');
+    expect(rowsOf(e)).toEqual([
+      ['Category', 'Seating', 'Tables', 'Use this value'],
+      ['Stock', '3', '9', 'Use this value'],
+    ]);
+  });
+
+  it('a bulk change says how many other records changed with it', async () => {
+    const s = structuredClone(schema) as typeof schema;
+    (s.collections.find((x) => x.key === 'products') as unknown as Record<string, unknown>).bulk = { status: true };
+    serverSchema = s;
+    await openProducts();
+    for (const name of ['Blue lamp', 'Floor lamp', 'Bar stool']) await click(byText('.mc-table tbody tr', name)?.querySelector('input.mc-check'));
+    await click($('[data-testid=mc-bulk-offline]'));
+    await click($('[data-testid=mc-dialog-confirm]'));
+    await openRow('Floor lamp');
+    const e = entries()[0]!;
+    expect(e.querySelector('[data-testid=mc-history-batch]')?.textContent).toBe('Changed together with 2 other records');
+    expect(rowsOf(e)).toEqual([['Online', 'Yes', 'No', 'Use this value']]);
+  });
+
+  it('a row the person cannot edit still shows its history, without "Use this value"', async () => {
+    permissionHints = true;
+    makeRecords();
+    await openProducts();
+    await click($('[data-testid=mc-load-more]'));
+    await openRow('Archived table');
+    expect($('[data-testid=mc-record-readonly]')).toBeTruthy();
+    const e = entries()[0]!;
+    expect(e.querySelector('.mc-rh-who')?.textContent).toBe('maria@example.com');
+    expect(rowsOf(e)).toEqual([['Price', '120', '99']]);
+    expect($('[data-testid=mc-history-use]')).toBeNull();
+  });
+
+  it('error, retry, load more, photo-less create entries and Italian', async () => {
+    const inner = records.history!;
+    let fail = true;
+    records.history = async (c, id, ctx) => {
+      if (fail) throw new CmsError('internal', 'down');
+      return inner(c, id, { ...ctx, limit: 1 });
+    };
+    await openProducts();
+    await openRow('Desk lamp');
+    expect(panel()?.querySelector('.mc-notice-error')).toBeTruthy();
+    fail = false;
+    await type(priceInput(), '90');
+    await click($('[data-testid=mc-record-save]'));
+    await type(priceInput(), '91');
+    await click($('[data-testid=mc-record-save]'));
+    expect(entries()).toHaveLength(1);
+    await click($('[data-testid=mc-history-more]'));
+    expect(entries()).toHaveLength(2);
+    expect($('[data-testid=mc-history-more]')).toBeNull();
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(<MostoAdmin language="it" editor={editor} />));
+    await flush();
+    await click($('[data-testid=mc-nav-records-products]'));
+    await openRow('Desk lamp');
+    expect(panel()?.querySelector('h2')?.textContent).toBe('Cronologia');
+    expect(entries()[0]?.querySelector('.mc-rh-op')?.textContent).toBe('Modificato');
+    expect(entries()[0]?.querySelector('[data-testid=mc-history-use]')?.textContent).toBe('Usa questo valore');
+    expect($('[data-testid=mc-history-more]')?.textContent).toBe('Carica altre');
+  });
+
+  it('no panel when the store keeps no history; the styles stack the table on a phone', async () => {
+    const { history: _h, hasHistory: _hh, ...rest } = records;
+    records = rest as RecordAdapter;
+    await openProducts();
+    await openRow('Blue lamp');
+    expect(panel()).toBeNull();
+    expect(opsOf('entryHistory')).toHaveLength(0);
+    expect(ADMIN_CSS).toMatch(/\.mc-rh-table td\[data-label\]::before\{content:attr\(data-label\)/);
   });
 });
 

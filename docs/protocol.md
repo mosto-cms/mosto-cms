@@ -529,16 +529,21 @@ empty value: no link). Clients show it as a "view on the site" link.
 |---|---|---|
 | `queryEntries` | `{ collection, search?, filters?, sort?, limit?, cursor?, withTotal?, withPermissions?, locale? }` | `{ entries: RecordEntry[], total?, next? }` |
 | `getEntry` | `{ collection, id, locale?, withPermissions? }` | `RecordEntry` |
-| `createEntry` | `{ collection, values, locale? }` | `{ id, revision, entry: RecordEntry \| null }` |
-| `updateEntry` | `{ collection, id, values, baseRevision?, locale? }` | `{ id, revision, entry: RecordEntry \| null }` |
-| `deleteEntry` | `{ collection, id, baseRevision? }` | `{ id, deleted: true }` |
-| `entryHistory` | `{ collection, id, limit? }` | `{ entries: [{ revision?, date, op, actor, changes? }] }`, newest first (`unsupported` without store history) |
+| `createEntry` | `{ collection, values, locale? }` | `{ id, revision, entry: RecordEntry \| null, warnings? }` |
+| `updateEntry` | `{ collection, id, values, baseRevision?, locale? }` | `{ id, revision, entry: RecordEntry \| null, warnings? }` |
+| `deleteEntry` | `{ collection, id, baseRevision? }` | `{ id, deleted: true, warnings? }` |
+| `entryHistory` | `{ collection, id, limit?, cursor? }` | `{ entries: RecordHistoryEntry[], next? }`, newest first, `limit` 1-100 (default 50); the entry must be readable (`not_found`); `unsupported` without store history ([records.md §8](records.md#8-record-history)) |
 | `updateEntries` | `{ collection, items: [{ id, baseRevision? }], values }` (1-50 items) | `BulkResult` |
 | `deleteEntries` | `{ collection, items: [{ id, baseRevision? }] }` (1-50 items) | `BulkResult` |
 | `uploadRecordMedia` | `{ collection, id, field, contentType, dataBase64, alt?, baseRevision? }` | `{ id, field, item: MediaItem, items: MediaItem[] \| null }` |
 | `reorderRecordMedia` | `{ collection, id, field, order: string[], baseRevision? }` | `{ id, field, items }` (`order` = every photo id, first = cover) |
 | `updateRecordMedia` | `{ collection, id, field, mediaId, alt: string \| null, baseRevision? }` | `{ id, field, item, items }` |
 | `removeRecordMedia` | `{ collection, id, field, mediaId, baseRevision? }` | `{ id, field, removed, items }` (never by AI) |
+
+**`warnings`** (any record write, and each written item of a bulk result plus the result
+itself): the write succeeded, then something after it failed. Today one code:
+`history_failed` (the history entry of that write could not be stored; the write is not
+undone). A bulk result also carries `batchId`, the id its history entries share.
 
 ```ts
 type MediaItem = { id: string; url: string; alt: string | null; position: number }; // position 0 = the cover

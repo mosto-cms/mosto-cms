@@ -4,6 +4,9 @@
 
 ### Patch Changes
 
+- Record history panel under the record form: who, when, what, an AI badge, before/after
+  per field, bulk grouping, Load more, "Use this value" (an unsaved change to review and
+  save), read-only rows included, English and Italian, phone layout.
 - Selection and bulk changes on record lists: checkbox column, select every row shown, the
   bulk bar with the schema's actions (online/offline, set a field, delete), a confirmation with
   the count, a per-row report with reasons and "retry the ones that failed"; locked read-only

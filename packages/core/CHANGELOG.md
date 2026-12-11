@@ -4,6 +4,11 @@
 
 ### Patch Changes
 
+- Record history: `ctx.audit` and `ctx.warn` on every record write, `warnings:
+  ['history_failed']` (the write is never undone), bulk `batchId`; `entryHistory` with
+  `cursor` / `next`, default 50, a readable-entry check and a cleaned answer; photo actions in
+  the history; history helpers; the memory adapter's `history` option, `failNextHistory()`,
+  `historyOf()`; `runRecordHistoryContract`. See docs/records.md section 8.
 - Roles, per-row rights and bulk changes for record collections: schema `rowRights`, `bulk`,
   `preview`; `getEntry` with `withPermissions`; operations `updateEntries` / `deleteEntries`
   (1-50 items, per entry, never atomic, one result per entry, one revalidation per call);

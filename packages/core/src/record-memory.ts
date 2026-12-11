@@ -152,7 +152,9 @@ export function createMemoryRecordAdapter(options: MemoryRecordAdapterOptions = 
   }
   let historyFault = false;
   let historyCounter = 0;
-  const date = () => new Date(Date.UTC(2026, 0, 1, 0, 0, revisionCounter + historyCounter)).toISOString();
+  // Real time, strictly increasing (newest first stays well defined within one millisecond).
+  let lastDate = 0;
+  const date = () => new Date((lastDate = Math.max(Date.now(), lastDate + 1))).toISOString();
   /** One history entry after a successful write (like an insert into an audit table, with the same failure policy). */
   const record = (
     c: RecordCollectionDef,
