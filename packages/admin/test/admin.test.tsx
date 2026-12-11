@@ -239,3 +239,34 @@ describe('workspace', () => {
     expect(byText('.mc-menu', 'Powered by')).toBeUndefined();
   });
 });
+
+describe('signed in through the host app', () => {
+  it('hides the sign-out of a host user and says where the session comes from', async () => {
+    await render({ editor: { email: 'maria@example.com', name: 'Maria', via: 'host' } });
+    await click($('.mc-avatar'));
+    expect(byText('.mc-menu', 'Signed in through your site account')).toBeTruthy();
+    expect(byText('.mc-menu button', 'Sign out')).toBeUndefined();
+  });
+
+  it('keeps the sign-out for a CMS editor', async () => {
+    await render({ editor: { email: 'anna@example.com', name: 'Anna' } });
+    await click($('.mc-avatar'));
+    expect(byText('.mc-menu button', 'Sign out')).toBeTruthy();
+  });
+
+  it('offers the site sign-in next to the editor form, opening in the top window', async () => {
+    await render({ siteName: 'Trattoria', hostSignIn: { url: '/auth/sign-in?next=/panel' } });
+    expect($('input[type=email]')).toBeTruthy();
+    const link = $<HTMLAnchorElement>('[data-testid=mc-host-sign-in]')!;
+    expect(link.getAttribute('href')).toBe('/auth/sign-in?next=/panel');
+    expect(link.getAttribute('target')).toBe('_top');
+    expect(link.textContent).toBe('Sign in with your site account');
+  });
+
+  it('shows only the site sign-in when the editor form is off', async () => {
+    await render({ siteName: 'Trattoria', hostSignIn: { url: '/sign-in', label: 'Use the panel' }, editorLogin: false });
+    expect($('input[type=email]')).toBeNull();
+    expect($('form')).toBeNull();
+    expect($('[data-testid=mc-host-sign-in]')?.textContent).toBe('Use the panel');
+  });
+});

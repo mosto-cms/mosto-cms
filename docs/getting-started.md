@@ -205,6 +205,11 @@ accepts it); every file must stay under `media.maxBytes` (10 MB by default). The
 in English and Italian, following the browser, and can be switched from the account menu.
 `defineMostoCms({ admin: { poweredBy: false } })` hides the "Powered by Mosto CMS" link.
 
+**Your site already has a login?** (a management panel, a member area.) Pass
+`auth: { resolvePrincipal(request) }` to `defineMostoCms` and the people signed in there open
+`/admin` with no second password; their commits are authored by them. See
+[auth.md, section 5](auth.md#5-one-login-with-the-host-app).
+
 ## 7. Production on GitHub
 
 Content is committed to your repository, one commit per publish:

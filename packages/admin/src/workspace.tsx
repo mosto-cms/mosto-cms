@@ -267,6 +267,7 @@ function AccountMenu({ editor, poweredBy, onSignOut }: { editor: Editor; powered
             <span className="mc-menu-label">{t('menu.signedInAs')}</span>
             <span style={{ fontWeight: 600 }}>{editor.name}</span>
             <span className="mc-small mc-muted">{editor.email}</span>
+            {editor.via === 'host' ? <span className="mc-small mc-muted">{t('menu.viaHost')}</span> : null}
           </div>
           <div className="mc-menu-section">
             <span className="mc-menu-label" id="mc-lang-label">
@@ -284,9 +285,11 @@ function AccountMenu({ editor, poweredBy, onSignOut }: { editor: Editor; powered
             <a className="mc-link" href="/" target="_blank" rel="noopener">
               {t('menu.viewSite')} ↗
             </a>
-            <button type="button" className="mc-btn mc-btn-small" onClick={onSignOut}>
-              {t('menu.signOut')}
-            </button>
+            {editor.via === 'host' ? null : (
+              <button type="button" className="mc-btn mc-btn-small" onClick={onSignOut}>
+                {t('menu.signOut')}
+              </button>
+            )}
           </div>
           {poweredBy ? (
             <div className="mc-menu-section" style={{ borderTop: '1px solid var(--line)', paddingTop: 12 }}>

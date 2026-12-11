@@ -1,6 +1,6 @@
 # Authentication and connector keys
 
-**Status:** draft for v0, implemented by `@mosto-cms/auth` and `@mosto-cms/next`.
+**Status:** draft for v0, implemented by `@mosto-cms/auth` and `@mosto-cms/next` (host login since `0.1.0-alpha.4`).
 
 A Mosto CMS site has no database, so every credential is either configured by the site owner
 (editors) or signed with the site's own secret (sessions, connector keys). Nothing here needs
@@ -116,8 +116,69 @@ json = { "v": 1, "kid": "<16 chars>", "w": false, "c": ["fleet"], "a": "human", 
 
 What a revoked or expired key never affects: the public site, `/admin` and editor sessions.
 
-## 5. What is not here (yet)
+## 5. One login with the host app
+
+Many sites already have a login of their own: a management panel, a SaaS dashboard, a member
+area. Instead of a second password, the CMS can trust that login. The host tells the CMS who
+is signed in and what they may do; the CMS applies it.
+
+```ts
+// mosto-cms.config.ts
+export const cms = defineMostoCms({
+  schema,
+  adapter: (env) => createGithubAdapter(githubAdapterOptionsFromEnv(env)),
+  auth: {
+    async resolvePrincipal(request) {
+      const user = await getSignedInUser(request); // the host's own session, its own cookies
+      if (!user || !user.canEditContent) return null; // nobody, or not allowed: CMS sign-in as before
+      return {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        roles: user.roles,
+        access: { write: true }, // optional: { write, collections, actor }
+      };
+    },
+    signInUrl: '/sign-in?next=/admin', // optional: offered on the CMS sign-in screen
+  },
+});
+```
+
+- **Order of a protocol call:** (1) a connector key in `Authorization`, judged alone as before;
+  (2) `resolvePrincipal(request)`; (3) the CMS editor cookie. The first that answers wins.
+- **`null` changes nothing:** when the hook returns `null`, the request is handled exactly as
+  without the hook (editor sign-in, editor cookie). A hook that throws counts as `null` and is
+  logged, so an outage of the host's auth never grants access.
+- **Access:** `access.write` (default `true`), `access.collections` (default: all) and
+  `access.actor` (default `human`) become the protocol access scope, enforced by the core like
+  a key's scope. `roles` is informational in this version.
+- **Commits** made by a host user are authored by them (name and email). The GitHub adapter's
+  `committer` (`MOSTO_CMS_GITHUB_COMMITTER`) stays the committer.
+- **Cross-site protection:** host-session calls get the same checks as editor sessions (JSON
+  only, `Origin` must be the site or an allowed origin). The host's own cookies should be
+  `SameSite=Lax` or stricter.
+- **The admin page** asks the same hook. A host user sees the editor straight away, with no
+  sign-in form and no sign-out button (the host owns the session; the account menu says
+  "Signed in through your site account"). When the host session ends, the next call is
+  `unauthorized` and the admin shows the sign-in screen.
+- **`signInUrl` / `signInLabel`:** the sign-in screen shows a link to the host's sign-in page,
+  opened in the top window (so it also works when the admin is framed inside the host's
+  panel).
+- **`editorLogin: false`:** turns the CMS's own sign-in off. The sign-in screen only offers
+  `signInUrl`, `POST /login` answers `403`, and editor cookies are ignored. Default `true`:
+  `MOSTO_CMS_EDITORS` keeps working next to the host login (useful for the agency or a
+  developer who has no account in the host app).
+- **Use the person's own credentials** in the hook (their session, their token). Never decide
+  access with a service account or an admin key: the hook is the gate.
+- **Framing the admin inside the host's panel** works on the same origin: allow it with
+  `Content-Security-Policy: frame-ancestors 'self'` (or `X-Frame-Options: SAMEORIGIN`). The
+  admin covers its whole viewport, so give the frame the full content area of the panel page.
+
+Discovery (`GET /api/mosto-cms`) lists `host-session` among the auth methods when the hook is
+set, and `GET /api/mosto-cms/session` returns the host user with `"via": "host"`.
+
+## 6. What is not here (yet)
 
 Roles and invitations, per-editor permissions, password reset by email and two-factor sign-in
-are outside v1: editors are a few people set up by the owner. Sites that need them can put
-their own login in front and build the protocol access themselves.
+are outside the CMS's own editor login: editors are a few people set up by the owner. Sites
+that need them use their own login through `resolvePrincipal` (section 5).

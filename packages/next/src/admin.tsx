@@ -13,18 +13,20 @@
  * Next.js 15 and on Next.js 16 with `cacheComponents: true`, where
  * `export const dynamic` would be a build error.
  *
- * The server reads the session cookie and passes only the signed-in editor
- * (or nobody) to the client; the schema and content are fetched by the
- * interface through `/api/mosto-cms`, after sign-in.
+ * The server reads the session and passes only the signed-in editor (or
+ * nobody) to the client; the schema and content are fetched by the interface
+ * through `/api/mosto-cms`, after sign-in. With `auth.resolvePrincipal` the
+ * person signed in to the host app comes first: the admin opens with no
+ * sign-in form and no sign-out (the host owns the session).
  */
-import { cookies } from 'next/headers';
+import { cookies, headers } from 'next/headers';
 import { Suspense } from 'react';
 import type { ReactElement } from 'react';
 
 import { MostoAdmin } from '@mosto-cms/admin';
 import { SESSION_COOKIE_DEV, SESSION_COOKIE_SECURE, type Session } from '@mosto-cms/auth';
 
-import type { AdminOptions, MostoCmsSite } from './site.js';
+import type { AdminOptions, HostCaller, MostoCmsSite } from './site.js';
 
 export const adminMetadata = {
   title: 'Mosto CMS',
@@ -47,17 +49,26 @@ function AdminLoading(): ReactElement {
   return <main style={{ minHeight: '100vh', background: '#f2ece0' }} aria-busy />;
 }
 
+/** A Request carrying this page's headers (cookies included), for the host's resolvePrincipal. */
+async function currentRequest(adminPath: string): Promise<Request> {
+  const h = await headers();
+  const host = h.get('x-forwarded-host') ?? h.get('host') ?? 'localhost';
+  const proto = (h.get('x-forwarded-proto') ?? (host.startsWith('localhost') || host.startsWith('127.') ? 'http' : 'https')).split(',')[0]?.trim() || 'https';
+  return new Request(`${proto}://${host}${adminPath}`, { headers: new Headers(h) });
+}
+
 export function createAdminPage(site: MostoCmsSite, overrides: AdminOptions = {}) {
   const options: AdminOptions = { ...site.admin, ...overrides };
 
   async function MostoCmsAdminSession(props: PageProps): Promise<ReactElement> {
     const params = (props.searchParams ? await props.searchParams : {}) ?? {};
+    const host: HostCaller | null = site.hasHostAuth ? await site.resolveHostPrincipal(await currentRequest(site.adminPath)) : null;
     const store = await cookies();
     const token = store.get(SESSION_COOKIE_SECURE)?.value ?? store.get(SESSION_COOKIE_DEV)?.value ?? null;
 
-    let session: Session | null;
+    let session: Session | null = null;
     try {
-      session = site.editorAuth().getSessionFromToken(token);
+      if (!host && site.editorLoginEnabled) session = site.editorAuth().getSessionFromToken(token);
     } catch (err) {
       // Missing or short MOSTO_CMS_SECRET: a message for the developer, no form.
       const message = err instanceof Error ? err.message : String(err);
@@ -77,8 +88,10 @@ export function createAdminPage(site: MostoCmsSite, overrides: AdminOptions = {}
         apiPath={site.apiPath}
         adminPath={site.adminPath}
         siteName={siteName(site)}
-        editor={session ? { email: session.email, name: session.name } : null}
+        editor={host ? { email: host.email, name: host.name, via: 'host' } : session ? { email: session.email, name: session.name } : null}
         loginError={error}
+        {...(site.hostSignIn ? { hostSignIn: site.hostSignIn } : {})}
+        {...(site.editorLoginEnabled ? {} : { editorLogin: false })}
         {...(options.pages ? { pages: options.pages } : {})}
         {...(options.poweredBy === false ? { poweredBy: false } : {})}
         {...(options.language ? { language: options.language } : {})}

@@ -32,6 +32,10 @@ export type MostoAdminProps = {
   language?: UiLanguage;
   /** Error to show on the sign-in screen (from a no-JavaScript sign-in). */
   loginError?: 'invalid' | 'locked' | null;
+  /** The site's own sign-in page, offered on the sign-in screen (opens in the top window). */
+  hostSignIn?: { url: string; label?: string } | null;
+  /** Show the CMS's own email and password form. Default true. */
+  editorLogin?: boolean;
 };
 
 export function MostoAdmin(props: MostoAdminProps) {
@@ -97,6 +101,8 @@ export function MostoAdmin(props: MostoAdminProps) {
             siteName={props.siteName ?? ''}
             initialError={ended ? 'ended' : (props.loginError ?? null)}
             poweredBy={poweredBy}
+            hostSignIn={props.hostSignIn ?? null}
+            editorLogin={props.editorLogin !== false}
             onSignedIn={(e) => {
               setEnded(false);
               setEditor(e);

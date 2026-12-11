@@ -17,6 +17,10 @@ export function LoginScreen(props: {
   siteName: string;
   initialError?: 'invalid' | 'locked' | 'ended' | null;
   poweredBy: boolean;
+  /** The site's own sign-in page (the CMS trusts the site's login). */
+  hostSignIn?: { url: string; label?: string } | null;
+  /** Show the email and password form. Default true. */
+  editorLogin?: boolean;
   onSignedIn(editor: Editor): void;
 }) {
   const { t, lang, setLang } = useUi();
@@ -52,6 +56,38 @@ export function LoginScreen(props: {
     } finally {
       setBusy(false);
     }
+  }
+
+  const editorLogin = props.editorLogin !== false;
+  const hostLink = props.hostSignIn ? (
+    <a className={`mc-btn ${editorLogin ? '' : 'mc-btn-primary'}`} style={{ width: '100%', minHeight: 46, justifyContent: 'center', textDecoration: 'none' }} href={props.hostSignIn.url} target="_top" data-testid="mc-host-sign-in">
+      {props.hostSignIn.label ?? t('login.host')}
+    </a>
+  ) : null;
+
+  if (!editorLogin) {
+    return (
+      <main className="mc-login">
+        <div className="mc-login-card" aria-labelledby={`${id}-h`}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <span className="mc-eyebrow">{props.siteName}</span>
+            <h1 id={`${id}-h`}>{t('login.title')}</h1>
+            <p className="mc-muted">{t('login.hostOnly')}</p>
+          </div>
+          {props.initialError === 'ended' ? (
+            <div className="mc-notice mc-notice-error" role="alert">
+              {t('login.ended')}
+            </div>
+          ) : null}
+          {hostLink}
+          {props.poweredBy ? (
+            <div className="mc-footer-line">
+              <PoweredBy />
+            </div>
+          ) : null}
+        </div>
+      </main>
+    );
   }
 
   return (
@@ -106,6 +142,14 @@ export function LoginScreen(props: {
             t('login.submit')
           )}
         </button>
+        {hostLink ? (
+          <>
+            <div className="mc-small mc-muted" style={{ textAlign: 'center' }}>
+              {t('login.or')}
+            </div>
+            {hostLink}
+          </>
+        ) : null}
         <div className="mc-footer-line">
           <div className="mc-seg" role="group" aria-label={t('menu.language')}>
             {UI_LANGUAGES.map((l) => (

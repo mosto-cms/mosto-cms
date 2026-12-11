@@ -16,22 +16,25 @@
  * a build error there). Next.js 15+ does not cache route handlers by default.
  *
  * Routes:
- *   POST /api/mosto-cms          the protocol: { op, input } (connector key or editor session)
+ *   POST /api/mosto-cms          the protocol: { op, input } (connector key, host session or editor session)
  *   GET  /api/mosto-cms          discovery: protocol version and auth methods, no secrets
  *   POST /api/mosto-cms/login    editor sign-in    (see @mosto-cms/auth)
  *   POST /api/mosto-cms/logout   editor sign-out
- *   GET  /api/mosto-cms/session  the signed-in editor, if any
+ *   GET  /api/mosto-cms/session  the signed-in editor (or host user), if any
  *
  * Authentication of a protocol call:
  *   1. `Authorization: Bearer <connector key>`: the key's scope becomes the
  *      access (write, collections, actor). A present but bad key is always
  *      `unauthorized`, it never falls back to the cookie.
- *   2. Otherwise the editor session cookie: full access as a human, commits
- *      authored by the editor. Cookie calls must be `application/json` and,
- *      when the browser sends an `Origin`, come from the site itself or an
- *      allowed origin (cross-site request forgery protection on top of
- *      SameSite=Strict).
- *   3. Otherwise `unauthorized`.
+ *   2. Otherwise, when the site trusts its host app's login (`auth.resolvePrincipal`),
+ *      the person signed in to the host: the access the host gives them,
+ *      commits authored by them.
+ *   3. Otherwise the editor session cookie: full access as a human, commits
+ *      authored by the editor.
+ *   4. Otherwise `unauthorized`.
+ * Session calls (2 and 3) must be `application/json` and, when the browser
+ * sends an `Origin`, come from the site itself or an allowed origin
+ * (cross-site request forgery protection on top of SameSite cookies).
  * A caller may send `X-Mosto-Actor: ai` to act as AI (never the other way).
  */
 import {
@@ -56,7 +59,7 @@ import type { MostoCmsSite } from './site.js';
 export type RouteContext = { params: Promise<Record<string, string | string[] | undefined>> };
 export type RouteHandler = (request: Request, context: RouteContext) => Promise<Response>;
 
-type Caller = { access: Access; author: { name: string; email: string }; via: 'key' | 'session'; keyId?: string };
+type Caller = { access: Access; author: { name: string; email: string }; via: 'key' | 'host' | 'session'; keyId?: string };
 
 const WRITE_OPS = new Set(['publish', 'revert', 'uploadAsset']);
 
@@ -112,15 +115,25 @@ async function authenticate(site: MostoCmsSite, request: Request): Promise<Calle
       },
     };
   }
-  const session = site.editorAuth().getSession(request);
+  const host = await site.resolveHostPrincipal(request);
+  if (host) {
+    assertSessionRequest(site, request);
+    return { via: 'host', access: host.access, author: { name: host.name, email: host.email } };
+  }
+  const session = site.editorLoginEnabled ? site.editorAuth().getSession(request) : null;
   if (!session) throw new CmsError('unauthorized', 'sign in or send a connector key');
+  assertSessionRequest(site, request);
+  return { via: 'session', access: { write: true, actor: 'human' }, author: { name: session.name, email: session.email } };
+}
+
+/** Cookie-authenticated calls: same origin (or allowed) and JSON only. */
+function assertSessionRequest(site: MostoCmsSite, request: Request): void {
   if (!isAllowedOrigin(request, site.allowedOrigins())) {
     throw new CmsError('forbidden', 'cross-site request refused');
   }
   if (!(request.headers.get('content-type') ?? '').toLowerCase().startsWith('application/json')) {
     throw new CmsError('bad_request', 'send the request as application/json');
   }
-  return { via: 'session', access: { write: true, actor: 'human' }, author: { name: session.name, email: session.email } };
 }
 
 /** Largest accepted body: an upload of `media.maxBytes` in base64, plus room for JSON. */
@@ -196,11 +209,20 @@ export function createRouteHandlers(site: MostoCmsSite): { GET: RouteHandler; PO
         return respond(200, {
           ok: true,
           protocol: PROTOCOL_VERSION,
-          result: { name: 'mosto-cms', protocol: PROTOCOL_VERSION, auth: ['connector-key', 'editor-session'] },
+          result: {
+            name: 'mosto-cms',
+            protocol: PROTOCOL_VERSION,
+            auth: ['connector-key', ...(site.hasHostAuth ? ['host-session'] : []), ...(site.editorLoginEnabled ? ['editor-session'] : [])],
+          },
         });
       }
       if (route.length === 1 && route[0] === 'session') {
         try {
+          const host = await site.resolveHostPrincipal(request);
+          if (host) {
+            return respond(200, { ok: true, protocol: PROTOCOL_VERSION, result: { editor: { email: host.email, name: host.name, via: 'host' } } });
+          }
+          if (!site.editorLoginEnabled) return respond(200, { ok: true, protocol: PROTOCOL_VERSION, result: { editor: null } });
           return site.editorAuth().handleSession(request);
         } catch (err) {
           return errorResponse(err);
@@ -212,7 +234,10 @@ export function createRouteHandlers(site: MostoCmsSite): { GET: RouteHandler; PO
       const route = await subRoute(site, request, context);
       try {
         if (route.length === 0) return await protocol(site, request);
-        if (route.length === 1 && route[0] === 'login') return await site.editorAuth().handleLogin(request);
+        if (route.length === 1 && route[0] === 'login') {
+          if (!site.editorLoginEnabled) throw new CmsError('forbidden', 'sign in with the site account');
+          return await site.editorAuth().handleLogin(request);
+        }
         if (route.length === 1 && route[0] === 'logout') return await site.editorAuth().handleLogout(request);
       } catch (err) {
         return errorResponse(err);
