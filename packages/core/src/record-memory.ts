@@ -5,6 +5,7 @@
  * `forbidden` (never a silent "saved"), and every update moves the revision.
  */
 import { CmsError } from './errors.js';
+import { auditOf, historyChanges, historyDiff, mediaHistoryDiff, readMediaHistory, warn, type HistoryValueOptions, type RecordHistoryOp } from './record-history.js';
 import type {
   Ctx,
   Filter,
@@ -34,6 +35,18 @@ export type MemoryRecordAdapterOptions = {
    * Default: everyone writes everything.
    */
   canWrite?(c: RecordCollectionDef, row: { id: string | null; values: Values }, ctx: Ctx, op: 'create' | 'update' | 'remove'): boolean;
+  /**
+   * The record history (on by default): one entry after every successful
+   * write, never after a refused one. `redact`: field paths whose values are
+   * never kept; `maxStringLength`: strings are cut (default 2,000 characters);
+   * `seed`: entries to start with, per collection → record id, newest first
+   * (e.g. to show an AI change in a demo). `false`: no history at all.
+   */
+  history?:
+    | false
+    | (HistoryValueOptions & {
+        seed?: Record<string, Record<string, RecordHistoryEntry[]>>;
+      });
   /** Id of a new row. Default: `<collection>-<n>`. */
   newId?(c: RecordCollectionDef, n: number): string;
   /**
@@ -68,6 +81,10 @@ export type MemoryRecordAdapter = RecordAdapter & {
   mediaRows(collection: string, id: string, field: string): MemoryMediaRow[];
   /** Make the next photo step fail as a store would: the file step or the row step (tests of compensation and partial failures). */
   failNextMedia(step: 'file' | 'row', code?: 'forbidden' | 'internal'): void;
+  /** Make storing the next history entry fail (the write still succeeds and warns `history_failed`). */
+  failNextHistory(): void;
+  /** Every history entry of one record, newest first, as stored (for assertions). */
+  historyOf(collection: string, id: string): RecordHistoryEntry[];
 };
 
 function compare(a: unknown, b: unknown): number {
@@ -129,19 +146,57 @@ export function createMemoryRecordAdapter(options: MemoryRecordAdapterOptions = 
     return t;
   };
   const toEntry = (row: Row): RecordEntry => ({ id: row.id, values: structuredClone(row.values), revision: row.revision });
-  const actorOf = (ctx: Ctx): RecordHistoryEntry['actor'] => ({
-    id: ctx.principal.id,
-    email: ctx.principal.email,
-    name: ctx.principal.name,
-    via: ctx.principal.via,
-    ...(ctx.principal.access.actor === 'ai' ? { ai: true } : {}),
-    ...(ctx.principal.onBehalfOf ? { onBehalfOf: ctx.principal.onBehalfOf } : {}),
-  });
-  const record = (c: RecordCollectionDef, id: string, entry: RecordHistoryEntry) => {
+  const historyOpts = options.history === false ? null : (options.history ?? {});
+  for (const [ck, byId] of Object.entries(historyOpts?.seed ?? {})) {
+    for (const [rid, list] of Object.entries(byId)) log.set(`${ck}\n${rid}`, structuredClone(list));
+  }
+  let historyFault = false;
+  let historyCounter = 0;
+  const date = () => new Date(Date.UTC(2026, 0, 1, 0, 0, revisionCounter + historyCounter)).toISOString();
+  /** One history entry after a successful write (like an insert into an audit table, with the same failure policy). */
+  const record = (
+    c: RecordCollectionDef,
+    id: string,
+    ctx: Ctx,
+    op: RecordHistoryOp,
+    stored: { changedFields: string[]; before: unknown; after: unknown },
+    revision?: string,
+  ) => {
+    if (!historyOpts) return;
+    if (historyFault) {
+      historyFault = false;
+      warn(ctx, 'history_failed');
+      return;
+    }
+    const audit = auditOf(ctx);
+    const ai = audit.actor === 'ai';
+    const entry: RecordHistoryEntry = {
+      id: `history-${++historyCounter}`,
+      date: date(),
+      op,
+      actor: {
+        id: audit.actorId,
+        label: audit.actorLabel,
+        ...(audit.actorLabel.includes('@') ? { email: audit.actorLabel } : { name: audit.actorLabel }),
+        via: audit.via,
+        ...(ai ? { ai: true } : {}),
+        ...(audit.onBehalfOf ? { onBehalfOf: audit.onBehalfOf } : {}),
+      },
+      ...(revision ? { revision } : {}),
+      ...(audit.batchId ? { batchId: audit.batchId } : {}),
+    };
+    // Stored as an audit table would (JSON), read back with the shared rules.
+    const json = structuredClone(stored);
+    const media = readMediaHistory(op, json.changedFields, json.before, json.after);
+    if (media) entry.media = media;
+    else entry.changes = historyChanges(json.changedFields, json.before, json.after);
     const k = `${c.key}\n${id}`;
     log.set(k, [entry, ...(log.get(k) ?? [])]);
   };
-  const date = () => new Date(Date.UTC(2026, 0, 1, 0, 0, revisionCounter)).toISOString();
+  const recordValues = (c: RecordCollectionDef, id: string, ctx: Ctx, op: 'create' | 'update' | 'delete', before: Values | null, after: Values | null, revision?: string) =>
+    record(c, id, ctx, op, historyDiff(op, before, after, historyOpts ?? {}), revision);
+  const recordMedia = (c: RecordCollectionDef, id: string, ctx: Ctx, op: 'media_upload' | 'media_reorder' | 'media_alt' | 'media_remove', field: FieldDef, change: Parameters<typeof mediaHistoryDiff>[2]) =>
+    record(c, id, ctx, op, mediaHistoryDiff(op, field.path, change, historyOpts ?? {}));
 
   /** The zero-row diagnosis a database adapter does after an UPDATE/DELETE that matched nothing. */
   function writable(c: RecordCollectionDef, id: string, ctx: Ctx & { baseRevision?: string }, op: 'update' | 'remove'): Row {
@@ -241,6 +296,7 @@ export function createMemoryRecordAdapter(options: MemoryRecordAdapterOptions = 
           const g = gallery(c, id, f);
           const position = g.reduce((m, r) => Math.max(m, r.position + 1), 0);
           g.push({ id: mediaId, path, position, alt: file.alt });
+          recordMedia(c, id, ctx, 'media_upload', f, { ids: [mediaId], altAfter: file.alt });
           return { id: mediaId, url: urlOf(path), alt: file.alt, position: ordered(g).findIndex((r) => r.id === mediaId) };
         },
         async reorder(c, f, id, ids, ctx) {
@@ -250,16 +306,20 @@ export function createMemoryRecordAdapter(options: MemoryRecordAdapterOptions = 
             throw new CmsError('conflict', 'the photos changed since they were read', { reason: 'media_changed' });
           }
           takeFault('row');
+          const before = ordered(g).map((r) => r.id);
           ids.forEach((x, i) => {
             (g.find((r) => r.id === x) as MemoryMediaRow).position = i;
           });
+          recordMedia(c, id, ctx, 'media_reorder', f, { ids, orderBefore: before, orderAfter: ids });
         },
         async update(c, f, id, mediaId, patch, ctx) {
           mediaParent(c, id, ctx, true);
           const r = gallery(c, id, f).find((x) => x.id === mediaId);
           if (!r) throw new CmsError('not_found', `no photo "${mediaId}"`);
           takeFault('row');
+          const was = r.alt;
           r.alt = patch.alt;
+          recordMedia(c, id, ctx, 'media_alt', f, { ids: [mediaId], altBefore: was, altAfter: patch.alt });
         },
         async remove(c, f, id, mediaId, ctx) {
           mediaParent(c, id, ctx, true);
@@ -278,6 +338,7 @@ export function createMemoryRecordAdapter(options: MemoryRecordAdapterOptions = 
             });
           }
           g.splice(g.indexOf(r), 1);
+          recordMedia(c, id, ctx, 'media_remove', f, { ids: [mediaId], altBefore: r.alt });
         },
         async clear(c, f, id, ctx) {
           mediaParent(c, id, ctx, true);
@@ -307,6 +368,12 @@ export function createMemoryRecordAdapter(options: MemoryRecordAdapterOptions = 
     },
     failNextMedia(step, code = 'forbidden') {
       fault = { step, code };
+    },
+    failNextHistory() {
+      historyFault = true;
+    },
+    historyOf(collection, id) {
+      return structuredClone(log.get(`${collection}\n${id}`) ?? []);
     },
 
     async query(c, q: Query, ctx) {
@@ -355,13 +422,7 @@ export function createMemoryRecordAdapter(options: MemoryRecordAdapterOptions = 
       if (table(c).some((r) => r.id === id)) throw new CmsError('conflict', `entry "${id}" already exists`);
       const row: Row = { id, values: structuredClone(values), revision: nextRevision() };
       table(c).push(row);
-      record(c, id, {
-        revision: row.revision,
-        date: date(),
-        op: 'create',
-        actor: actorOf(ctx),
-        changes: Object.entries(values).map(([path, after]) => ({ path, before: null, after })),
-      });
+      recordValues(c, id, ctx, 'create', null, values, row.revision);
       return { id, revision: row.revision };
     },
 
@@ -372,24 +433,21 @@ export function createMemoryRecordAdapter(options: MemoryRecordAdapterOptions = 
       if (!canWrite(c, { id, values: { ...row.values, ...values } }, ctx, 'update')) {
         throw new CmsError('forbidden', `you may not change entry "${id}" of "${c.key}" this way`, { id });
       }
-      const changes = Object.entries(values).map(([path, after]) => ({
-        path,
-        before: (row.values[path] ?? null) as RecordValue,
-        after,
-      }));
+      const before: Values = {};
+      for (const path of Object.keys(values)) before[path] = (row.values[path] ?? null) as RecordValue;
       row.values = { ...row.values, ...structuredClone(values) };
       row.revision = nextRevision();
-      record(c, id, { revision: row.revision, date: date(), op: 'update', actor: actorOf(ctx), changes });
+      recordValues(c, id, ctx, 'update', before, values, row.revision);
       return { revision: row.revision };
     },
 
     async remove(c, id, ctx) {
       calls.remove++;
-      writable(c, id, ctx, 'remove');
+      const gone = writable(c, id, ctx, 'remove');
       tables.set(c.key, table(c).filter((r) => r.id !== id));
       // Photo rows cascade with their record (the files are the caller's job: `media.clear` first).
       for (const k of [...galleries.keys()]) if (k.startsWith(`${c.key}\n${id}\n`)) galleries.delete(k);
-      record(c, id, { date: date(), op: 'delete', actor: actorOf(ctx) });
+      recordValues(c, id, ctx, 'delete', structuredClone(gone.values), null);
     },
 
     async permissions(c, ids, ctx) {
@@ -403,17 +461,34 @@ export function createMemoryRecordAdapter(options: MemoryRecordAdapterOptions = 
       return out;
     },
 
-    async history(c, id, ctx) {
-      calls.history++;
-      const row = table(c).find((r) => r.id === id);
-      if (row && !canRead(c, row, ctx)) return [];
-      return structuredClone((log.get(`${c.key}\n${id}`) ?? []).slice(0, ctx.limit));
-    },
 
     rows(collection) {
       return structuredClone(tables.get(collection) ?? []);
     },
   };
+  if (historyOpts) {
+    adapter.history = async (c, id, ctx) => {
+      calls.history++;
+      const row = table(c).find((r) => r.id === id);
+      if (row && !canRead(c, row, ctx)) return { entries: [] };
+      const all = log.get(`${c.key}\n${id}`) ?? [];
+      const offset = ctx.cursor ? decodeCursor(ctx.cursor) : 0;
+      const page = structuredClone(all.slice(offset, offset + ctx.limit));
+      for (const e of page) {
+        if (!e.batchId) continue;
+        // Records of the same bulk call (that are still readable or were deleted).
+        let size = 0;
+        for (const [k, list] of log) {
+          if (!k.startsWith(`${c.key}\n`) || !list.some((x) => x.batchId === e.batchId)) continue;
+          const rid = k.slice(c.key.length + 1);
+          const r = table(c).find((x) => x.id === rid);
+          if (!r || canRead(c, r, ctx)) size++;
+        }
+        e.batchSize = size;
+      }
+      return { entries: page, ...(offset + ctx.limit < all.length ? { next: encodeCursor(offset + ctx.limit) } : {}) };
+    };
+  }
   return adapter;
 }
 

@@ -4,9 +4,18 @@
  * row-level security decides row by row.
  */
 import {
+  auditOf,
   CmsError,
+  HISTORY_OPS,
+  historyChanges,
+  historyDiff,
   isCmsError,
+  mediaHistoryDiff,
+  readMediaHistory,
+  warn,
   type CmsErrorCode,
+  type RecordHistoryEntry,
+  type RecordHistoryOp,
   type Ctx,
   type FieldDef,
   type Filter,
@@ -22,8 +31,10 @@ import {
 import type { PostgrestClientLike, PostgrestErrorLike, PostgrestFilterLike, PostgrestResponseLike, SupabaseLike } from './client.js';
 import { assertNotServiceRole } from './guard.js';
 import { isIdentifier, resolveMappings, type ResolvedMapping, type ScopeValue, type SupabaseCollectionMapping } from './mapping.js';
+import { decodeHistoryCursor, encodeHistoryCursor, scopeJson, type SupabaseHistoryOptions } from './history.js';
 import { createSupabaseMedia } from './media.js';
 import {
+  quoteValue,
   applyIn,
   applySearch,
   decodeCursor,
@@ -49,7 +60,9 @@ export type AdapterOp =
   | 'mediaReorder'
   | 'mediaUpdate'
   | 'mediaRemove'
-  | 'mediaClear';
+  | 'mediaClear'
+  | 'history'
+  | 'historyWrite';
 
 /** What `onError` gets besides the raw error. */
 export type StoreErrorInfo = {
@@ -81,6 +94,14 @@ export type SupabaseRecordAdapterOptions = {
   onError?: (error: unknown, info: StoreErrorInfo) => void;
   /** Adapter name in messages. Default "supabase". */
   name?: string;
+  /**
+   * Record history for every mapped collection (a collection's own `history`
+   * overrides it, `false` turns it off): after EVERY successful write, one row
+   * in this append-only table, inserted with the user's own client. A failed
+   * insert never undoes the write: the result warns `history_failed` and
+   * `onError` is called (op `historyWrite`). See the README, "Record history".
+   */
+  history?: SupabaseHistoryOptions;
 };
 
 type Row = Record<string, unknown>;
@@ -169,7 +190,7 @@ export function createSupabaseRecordAdapter(options: SupabaseRecordAdapterOption
   if (options == null || typeof options.client !== 'function') {
     throw new Error('@mosto-cms/adapter-supabase: options.client must be a function (ctx) => the signed-in user\'s Supabase client');
   }
-  const mappings = resolveMappings(options.schema, options.collections);
+  const mappings = resolveMappings(options.schema, options.collections, options.history);
   const name = options.name ?? 'supabase';
   const onError = options.onError ?? defaultOnError;
 
@@ -439,6 +460,211 @@ export function createSupabaseRecordAdapter(options: SupabaseRecordAdapterOption
     return new CmsError('forbidden', `you may not ${op === 'remove' ? 'delete' : 'change'} entry "${id}" of "${m.key}"`, { id });
   }
 
+  /* ---------------------------- record history ---------------------------- */
+
+  /** The mapped fields among the values written. */
+  function fieldsOf(m: ResolvedMapping, values: Values): FieldDef[] {
+    return m.fields.filter((f) => Object.prototype.hasOwnProperty.call(values, f.path));
+  }
+
+  /** A row's values for these fields, as the protocol has them. */
+  function valuesOf(m: ResolvedMapping, row: Row, fields: readonly FieldDef[]): Values {
+    const out: Values = {};
+    for (const f of fields) out[f.path] = fromColumn(f, row[m.columnOf.get(f.path) as string]);
+    return out;
+  }
+
+  /** "Before" rows of bulk calls: ONE read per call (all its ids), each item takes its row. */
+  const batches = new Map<string, { rows: Promise<Map<string, Row> | null>; left: Set<string> }>();
+
+  async function readRows(client: PostgrestClientLike, m: ResolvedMapping, ids: string[], ctx: Ctx, op: AdapterOp): Promise<Map<string, Row> | null> {
+    try {
+      const scope = await scopeOf(m, ctx, op);
+      const res = await run(applyIn(applyScope(client.from(m.table).select(columnsOf(m, m.fields)), scope), m.id, ids), op, m);
+      if (res.error) return null;
+      return new Map(rowsOf(res, op, m).map((r) => [idOf(m, r, op), r]));
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The stored values of a row before a write, for its history: one read with
+   * the same client and scope; for an item of a bulk call, the call's single
+   * `in()` read. Null when it cannot be read (the write then decides).
+   */
+  async function rowBefore(client: PostgrestClientLike, m: ResolvedMapping, id: string, ctx: Ctx, op: AdapterOp, fields: readonly FieldDef[]): Promise<Values | null> {
+    const audit = ctx.audit;
+    try {
+      if (audit?.batchId && audit.batchIds?.includes(id)) {
+        let entry = batches.get(audit.batchId);
+        if (!entry) {
+          const ids = audit.batchIds.slice(0, 100);
+          entry = { rows: readRows(client, m, ids, ctx, op), left: new Set(ids) };
+          batches.set(audit.batchId, entry);
+          // A batch stopped half-way never empties its entry: keep only the latest few.
+          while (batches.size > 20) batches.delete(batches.keys().next().value as string);
+        }
+        entry.left.delete(id);
+        if (entry.left.size === 0) batches.delete(audit.batchId);
+        const row = (await entry.rows)?.get(id);
+        return row ? valuesOf(m, row, fields) : null;
+      }
+      const scope = await scopeOf(m, ctx, op);
+      const res = await run(applyScope(client.from(m.table).select(columnsOf(m, fields)).eq(m.id, id), scope).maybeSingle(), op, m);
+      if (res.error) return null;
+      const row = rowsOf(res, op, m)[0];
+      return row ? valuesOf(m, row, fields) : null;
+    } catch (err) {
+      if (isCmsError(err) && err.code === 'unauthorized') throw err;
+      return null;
+    }
+  }
+
+  /** The scope a history row carries, and history reads are filtered with. */
+  async function historyScope(m: ResolvedMapping, ctx: Ctx, op: AdapterOp): Promise<Record<string, ScopeValue> | null> {
+    const h = m.history;
+    if (!h?.scope) return null;
+    return scopeJson(await scopeOf(h.scope === 'collection' ? m : { ...m, scope: h.scope }, ctx, op));
+  }
+
+  /**
+   * One history row after a successful write, with the same (user's own)
+   * client. Never throws: a failure is reported to onError and the write's
+   * result warns `history_failed` (the write is not undone).
+   */
+  async function writeHistory(
+    client: PostgrestClientLike,
+    m: ResolvedMapping,
+    ctx: Ctx,
+    recordId: string,
+    op: RecordHistoryOp,
+    stored: { changedFields: string[]; before: unknown; after: unknown },
+    revision?: string,
+  ): Promise<void> {
+    const h = m.history;
+    if (!h) return;
+    try {
+      const audit = auditOf(ctx);
+      const { col } = h;
+      const row: Row = {
+        [col.collection]: m.key,
+        [col.recordId]: recordId,
+        [col.op]: op,
+        [col.actor]: audit.actor,
+        [col.actorId]: audit.actorId,
+        [col.onBehalfOf]: audit.onBehalfOf ?? null,
+        [col.before]: stored.before,
+        [col.after]: stored.after,
+      };
+      if (col.actorLabel) row[col.actorLabel] = audit.actorLabel;
+      if (col.batchId) row[col.batchId] = audit.batchId ?? null;
+      if (col.changedFields) row[col.changedFields] = stored.changedFields;
+      if (col.revision) row[col.revision] = revision ?? null;
+      if (col.scope) row[col.scope] = await historyScope(m, ctx, 'historyWrite');
+      // No select: an INSERT policy is enough (who may read history is a separate policy).
+      const res = (await (client.from(h.table).insert(row) as unknown as PromiseLike<PostgrestResponseLike>)) as PostgrestResponseLike | null;
+      if (res == null || typeof res !== 'object') throw new Error('the history insert gave no answer');
+      if (res.error) throw res.error;
+    } catch (err) {
+      report(err, { op: 'historyWrite', collection: m.key });
+      warn(ctx, 'history_failed');
+    }
+  }
+
+  const textOf = (v: unknown) => (typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'bigint' ? String(v) : '');
+
+  /** A stored history row as the core's entry (the current `redact` applies to old rows too). */
+  function toHistoryEntry(m: ResolvedMapping, row: Row): RecordHistoryEntry | null {
+    const h = m.history as NonNullable<ResolvedMapping['history']>;
+    const { col } = h;
+    const op = textOf(row[col.op]) as RecordHistoryOp;
+    if (!HISTORY_OPS.includes(op)) return null;
+    const at = textOf(row[col.createdAt]);
+    const time = Date.parse(at);
+    const label = col.actorLabel ? textOf(row[col.actorLabel]) : '';
+    const onBehalfOf = textOf(row[col.onBehalfOf]);
+    const changed = col.changedFields && Array.isArray(row[col.changedFields]) ? (row[col.changedFields] as unknown[]).filter((x): x is string => typeof x === 'string') : null;
+    const entry: RecordHistoryEntry = {
+      id: textOf(row[col.id]),
+      date: Number.isNaN(time) ? at : new Date(time).toISOString(),
+      op,
+      actor: {
+        ...(textOf(row[col.actorId]) ? { id: textOf(row[col.actorId]) } : {}),
+        ...(label ? { label, ...(label.includes('@') ? { email: label } : { name: label }) } : {}),
+        ...(row[col.actor] === 'ai' ? { ai: true } : {}),
+        ...(onBehalfOf ? { onBehalfOf } : {}),
+      },
+    };
+    const revision = col.revision ? textOf(row[col.revision]) : '';
+    if (revision) entry.revision = revision;
+    const batchId = col.batchId ? textOf(row[col.batchId]) : '';
+    if (batchId) entry.batchId = batchId;
+    const media = readMediaHistory(op, changed, row[col.before], row[col.after]);
+    if (media) entry.media = media;
+    else {
+      const hidden = new Set(h.redact);
+      entry.changes = historyChanges(changed, row[col.before], row[col.after]).map((c) =>
+        hidden.has(c.path) ? { path: c.path, before: null, after: null, redacted: true as const } : c,
+      );
+    }
+    return entry;
+  }
+
+  /** The history of one record, newest first: one read, plus one for the size of bulk calls on the page. */
+  async function readHistory(c: RecordCollectionDef, id: string, ctx: Ctx & { limit: number; cursor?: string }): Promise<{ entries: RecordHistoryEntry[]; next?: string }> {
+    const m = mappingOf(c);
+    const h = m.history;
+    if (!h) throw new CmsError('unsupported', `"${c.key}" keeps no history in the ${name} adapter`);
+    const { col } = h;
+    const client = await clientFor(ctx, 'history', m);
+    const limit = Math.max(1, Math.min(ctx.limit, h.limit));
+    const scope = col.scope ? await historyScope(m, ctx, 'history') : null;
+    const cols = [col.id, col.op, col.actor, col.actorId, col.actorLabel, col.onBehalfOf, col.batchId, col.changedFields, col.before, col.after, col.revision, col.createdAt].filter((x): x is string => x !== null);
+    let b = client.from(h.table).select(cols.join(',')).eq(col.collection, m.key).eq(col.recordId, id);
+    if (scope && col.scope) b = b.eq(col.scope, JSON.stringify(scope));
+    if (ctx.cursor !== undefined) {
+      const cur = decodeHistoryCursor(ctx.cursor);
+      if (!cur) throw new CmsError('bad_request', 'invalid cursor: send the "next" of the previous history page');
+      b = b.or(`${col.createdAt}.lt.${quoteValue(cur[0])},and(${col.createdAt}.eq.${quoteValue(cur[0])},${col.id}.lt.${quoteValue(cur[1])})`);
+    }
+    b = b.order(col.createdAt, { ascending: false }).order(col.id, { ascending: false }).limit(limit + 1);
+    const res = await run(b, 'history', m);
+    if (res.error) {
+      if (INVALID_INPUT.has(res.error.code ?? '')) return { entries: [] };
+      throw storeError(res.error, res.status, 'history', m);
+    }
+    const rows = rowsOf(res, 'history', m);
+    const page = rows.slice(0, limit);
+    const entries = page.map((r) => toHistoryEntry(m, r)).filter((e): e is RecordHistoryEntry => e !== null);
+    const batchIds = [...new Set(entries.map((e) => e.batchId).filter((x): x is string => Boolean(x)))];
+    if (batchIds.length > 0 && col.batchId) {
+      // How many records each bulk call changed (the ones whose history the caller may read).
+      try {
+        let q = applyIn(client.from(h.table).select(`${col.recordId},${col.batchId}`).eq(col.collection, m.key), col.batchId, batchIds);
+        if (scope && col.scope) q = q.eq(col.scope, JSON.stringify(scope));
+        const r = await run(q.limit(5000), 'history', m);
+        if (!r.error) {
+          const sizes = new Map<string, Set<string>>();
+          for (const x of rowsOf(r, 'history', m)) {
+            const bid = textOf(x[col.batchId]);
+            if (!sizes.has(bid)) sizes.set(bid, new Set());
+            sizes.get(bid)?.add(textOf(x[col.recordId]));
+          }
+          for (const e of entries) if (e.batchId && sizes.get(e.batchId)?.size) e.batchSize = sizes.get(e.batchId)?.size as number;
+        }
+      } catch {
+        // The size is a hint: the page stands without it.
+      }
+    }
+    const last = page[page.length - 1];
+    return {
+      entries,
+      ...(rows.length > limit && last ? { next: encodeHistoryCursor(textOf(last[col.createdAt]), textOf(last[col.id])) } : {}),
+    };
+  }
+
+
   const anyRights = [...mappings.values()].some((m) => m.rights || m.readOnly);
 
   const adapter: RecordAdapter = {
@@ -521,14 +747,17 @@ export function createSupabaseRecordAdapter(options: SupabaseRecordAdapterOption
       }
       const row: Row = { ...defaults, ...patch };
       for (const [col, v] of scope) row[col] = v;
-      const res = await run(client.from(m.table).insert(row).select(columnsOf(m, [])).single(), 'create', m);
+      const written = m.history ? fieldsOf(m, values) : [];
+      const res = await run(client.from(m.table).insert(row).select(columnsOf(m, written)).single(), 'create', m);
       if (res.error) throw storeError(res.error, res.status, 'create', m);
       const saved = rowsOf(res, 'create', m)[0];
       if (!saved) {
         report(new Error('insert returned no row'), { op: 'create', collection: m.key, returned: 'internal' });
         throw new CmsError('internal', 'the database gave an unexpected answer');
       }
-      return { id: idOf(m, saved, 'create'), revision: revisionOf(m, saved, {}, 'create') };
+      const out = { id: idOf(m, saved, 'create'), revision: revisionOf(m, saved, {}, 'create') };
+      if (m.history) await writeHistory(client, m, ctx, out.id, 'create', historyDiff('create', null, valuesOf(m, saved, written), m.history), out.revision);
+      return out;
     },
 
     async update(c, id, values, ctx) {
@@ -538,9 +767,12 @@ export function createSupabaseRecordAdapter(options: SupabaseRecordAdapterOption
       const patch = toPatch(m, values);
       if (Object.keys(patch).length === 0) throw new CmsError('bad_request', 'no values given');
       checkScope(patch, scope, m);
+      // History: the row before (one read, or one per bulk call), the new values from the UPDATE itself.
+      const written = m.history ? fieldsOf(m, values) : [];
+      const before = m.history ? await rowBefore(client, m, id, ctx, 'update', written) : null;
       let b = applyScope(client.from(m.table).update(patch).eq(m.id, id), scope);
       if (ctx.baseRevision !== undefined) b = b.eq(m.revision as string, ctx.baseRevision);
-      const res = await run(b.select(columnsOf(m, [])), 'update', m);
+      const res = await run(b.select(columnsOf(m, written)), 'update', m);
       if (res.error) {
         // A malformed id or revision cannot match a row: diagnose like zero rows.
         if (INVALID_INPUT.has(res.error.code ?? '')) {
@@ -558,6 +790,7 @@ export function createSupabaseRecordAdapter(options: SupabaseRecordAdapterOption
       if (ctx.baseRevision !== undefined && revision === ctx.baseRevision) {
         report(new Error(`the revision column "${m.revision}" did not change on update: add an update trigger`), { op: 'update', collection: m.key });
       }
+      if (m.history) await writeHistory(client, m, ctx, id, 'update', historyDiff('update', before ?? {}, valuesOf(m, rows[0] as Row, written), m.history), revision);
       return { revision };
     },
 
@@ -565,6 +798,7 @@ export function createSupabaseRecordAdapter(options: SupabaseRecordAdapterOption
       const m = writable(c);
       const client = await clientFor(ctx, 'remove', m);
       const scope = await scopeOf(m, ctx, 'remove');
+      const before = m.history ? await rowBefore(client, m, id, ctx, 'remove', m.fields) : null;
       let b = applyScope(client.from(m.table).delete().eq(m.id, id), scope);
       if (ctx.baseRevision !== undefined) b = b.eq(m.revision as string, ctx.baseRevision);
       const res = await run(b.select(m.id), 'remove', m);
@@ -576,6 +810,7 @@ export function createSupabaseRecordAdapter(options: SupabaseRecordAdapterOption
         throw storeError(res.error, res.status, 'remove', m);
       }
       if (rowsOf(res, 'remove', m).length === 0) throw await diagnose(client, m, id, scope, ctx.baseRevision, 'remove');
+      if (m.history) await writeHistory(client, m, ctx, id, 'delete', historyDiff('delete', before ?? {}, null, m.history));
     },
   };
 
@@ -672,7 +907,17 @@ export function createSupabaseRecordAdapter(options: SupabaseRecordAdapterOption
       rowsOf,
       storeError,
       report,
+      historyOn: (m) => m.history !== null,
+      async history(client, m, field, recordId, ctx, op, change) {
+        if (!m.history) return;
+        await writeHistory(client, m, ctx, recordId, op, mediaHistoryDiff(op, field, change, m.history));
+      },
     });
+  }
+
+  if ([...mappings.values()].some((m) => m.history)) {
+    adapter.hasHistory = (c) => mappings.get(c.key)?.history != null;
+    adapter.history = readHistory;
   }
 
   if (anyRights) {

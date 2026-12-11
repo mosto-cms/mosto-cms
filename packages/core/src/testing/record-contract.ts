@@ -580,3 +580,4 @@ export function runRecordAdapterContract(
 }
 
 export * from './media-contract.js';
+export * from './history-contract.js';

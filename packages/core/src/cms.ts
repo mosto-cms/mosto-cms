@@ -44,6 +44,16 @@ import {
   type Values,
 } from './records.js';
 import {
+  HISTORY_DEFAULT_LIMIT,
+  HISTORY_MAX_LIMIT,
+  HISTORY_OPS,
+  readStoredHistoryValue,
+  type RecordHistoryChange,
+  type RecordHistoryOp,
+  type RecordWarning,
+  type WriteAudit,
+} from './record-history.js';
+import {
   getCollection,
   isFileCollection,
   isRecordCollection,
@@ -415,7 +425,7 @@ export function createCms(options: CmsOptions) {
       create: write,
       update: write,
       delete: del,
-      history: typeof records?.history === 'function',
+      history: typeof records?.history === 'function' && (records.hasHistory?.(c) ?? true),
       permissions: c.rowRights === true && typeof records?.permissions === 'function',
       bulkUpdate: write && Boolean(bulk && (bulk.status || bulk.fields.length > 0)),
       bulkDelete: del && Boolean(bulk?.delete),
@@ -836,6 +846,39 @@ export function createCms(options: CmsOptions) {
     };
   }
 
+  /** Who writes, for the record history: AI writes always name the person they act for (checked before). */
+  function writeAudit(batch?: { id: string; ids: string[] }): WriteAudit {
+    return {
+      actor: access.actor === 'ai' ? 'ai' : 'human',
+      actorId: principal.id,
+      actorLabel: principal.email || principal.name || principal.id,
+      via: principal.via,
+      ...(principal.onBehalfOf ? { onBehalfOf: principal.onBehalfOf } : {}),
+      ...(batch ? { batchId: batch.id, batchIds: [...batch.ids] } : {}),
+    };
+  }
+
+  /** The warnings of one write (`ctx.warn`), added to its result. */
+  type Warnings = { add(code: RecordWarning): void; out(): { warnings?: RecordWarning[] } };
+  function warnings(): Warnings {
+    const list = new Set<RecordWarning>();
+    return {
+      add: (code) => {
+        if (code === 'history_failed') list.add(code);
+      },
+      out: () => (list.size > 0 ? { warnings: [...list] } : {}),
+    };
+  }
+
+  /** The context of a write call: the caller, who writes (`audit`) and a warning sink. */
+  function writeCtx(w: Warnings, extra?: { baseRevision?: string | undefined; batch?: { id: string; ids: string[] } }): Ctx & { baseRevision?: string } {
+    return {
+      ...recordCtx(extra?.baseRevision !== undefined ? { baseRevision: extra.baseRevision } : undefined),
+      audit: writeAudit(extra?.batch),
+      warn: (code) => w.add(code),
+    };
+  }
+
   /** Writes need a writable scope and a role allowed to write; AI writes name the person they act for. */
   function requireRecordWrite(c: RecordCollectionDef): void {
     requireWrite();
@@ -967,15 +1010,17 @@ export function createCms(options: CmsOptions) {
     id: string;
     revision: string;
     entry: RecordEntry | null;
+    warnings?: RecordWarning[];
   }> {
     const { c, store } = recordCollectionOrThrow(input.collection);
     requireRecordWrite(c);
     const values = validateRecordValues(c, input.values, { mode: 'create', actor: access.actor });
-    const res = await store.create(c, values, recordCtx());
+    const w = warnings();
+    const res = await store.create(c, values, writeCtx(w));
     const id = typeof res?.id === 'number' ? String(res.id) : str(res?.id, 'id');
     const revision = str(res?.revision, 'revision');
     await afterRecordWrite({ op: 'createEntry', collection: c.key, ids: [id] });
-    return { id, revision, entry: await readBack(c, store, id, input.locale ?? defaultLocale) };
+    return { id, revision, entry: await readBack(c, store, id, input.locale ?? defaultLocale), ...w.out() };
   }
 
   async function updateEntry(input: {
@@ -985,7 +1030,7 @@ export function createCms(options: CmsOptions) {
     /** The revision the caller read. Required for AI; without it, last write wins. */
     baseRevision?: string;
     locale?: string;
-  }): Promise<{ id: string; revision: string; entry: RecordEntry | null }> {
+  }): Promise<{ id: string; revision: string; entry: RecordEntry | null; warnings?: RecordWarning[] }> {
     const { c, store } = recordCollectionOrThrow(input.collection);
     requireRecordWrite(c);
     if (access.actor === 'ai' && input.baseRevision === undefined) {
@@ -993,13 +1038,14 @@ export function createCms(options: CmsOptions) {
     }
     const values = validateRecordValues(c, input.values, { mode: 'update', actor: access.actor });
     if (Object.keys(values).length === 0) throw new CmsError('bad_request', 'no values given');
-    const res = await store.update(c, input.id, values, recordCtx({ ...(input.baseRevision !== undefined ? { baseRevision: input.baseRevision } : {}) }));
+    const w = warnings();
+    const res = await store.update(c, input.id, values, writeCtx(w, { baseRevision: input.baseRevision }));
     const revision = str(res?.revision, 'revision');
     await afterRecordWrite({ op: 'updateEntry', collection: c.key, ids: [input.id] });
-    return { id: input.id, revision, entry: await readBack(c, store, input.id, input.locale ?? defaultLocale) };
+    return { id: input.id, revision, entry: await readBack(c, store, input.id, input.locale ?? defaultLocale), ...w.out() };
   }
 
-  async function deleteEntry(input: { collection: string; id: string; baseRevision?: string }): Promise<{ id: string; deleted: true }> {
+  async function deleteEntry(input: { collection: string; id: string; baseRevision?: string }): Promise<{ id: string; deleted: true; warnings?: RecordWarning[] }> {
     // Hard rule, before anything else: AI never deletes, whatever its scope.
     if (access.actor === 'ai') {
       throw new CmsError('forbidden', 'AI callers cannot delete entries', { reason: 'ai_cannot_delete' });
@@ -1009,9 +1055,10 @@ export function createCms(options: CmsOptions) {
     if (!roleAllows(c, 'delete')) {
       throw new CmsError('forbidden', `your role may not delete entries of "${c.key}"`, { reason: 'role' });
     }
-    await removeWithPhotos(c, store, input.id, input.baseRevision);
+    const w = warnings();
+    await removeWithPhotos(c, store, input.id, input.baseRevision, w);
     await afterRecordWrite({ op: 'deleteEntry', collection: c.key, ids: [input.id] });
-    return { id: input.id, deleted: true };
+    return { id: input.id, deleted: true, ...w.out() };
   }
 
 
@@ -1020,7 +1067,14 @@ export function createCms(options: CmsOptions) {
    * permissions usually check the parent record, so once it is gone its files
    * could no longer be deleted). Files gone but the record refused: `partial_failure`.
    */
-  async function removeWithPhotos(c: RecordCollectionDef, store: RecordAdapter, id: string, baseRevision: string | undefined): Promise<void> {
+  async function removeWithPhotos(
+    c: RecordCollectionDef,
+    store: RecordAdapter,
+    id: string,
+    baseRevision: string | undefined,
+    w: Warnings,
+    batch?: { id: string; ids: string[] },
+  ): Promise<void> {
     const input = { id, baseRevision };
     const galleries = media ? galleriesOf(c) : [];
     let filesRemoved = 0;
@@ -1057,7 +1111,7 @@ export function createCms(options: CmsOptions) {
       }
     }
     try {
-      await store.remove(c, input.id, recordCtx({ ...(input.baseRevision !== undefined ? { baseRevision: input.baseRevision } : {}) }));
+      await store.remove(c, input.id, writeCtx(w, { baseRevision: input.baseRevision, ...(batch ? { batch } : {}) }));
     } catch (err) {
       if (filesRemoved === 0) throw err;
       await afterRecordWrite({ op: 'removeRecordMedia', collection: c.key, ids: [input.id] });
@@ -1137,7 +1191,7 @@ export function createCms(options: CmsOptions) {
     dataBase64: string;
     alt?: string | null;
     baseRevision?: string;
-  }): Promise<{ id: string; field: string; item: MediaItem; items: MediaItem[] | null }> {
+  }): Promise<{ id: string; field: string; item: MediaItem; items: MediaItem[] | null; warnings?: RecordWarning[] }> {
     const { c, field, m } = await mediaTarget(input);
     const alt = altOrThrow(c, field, input.alt ?? null);
     const file = checkMediaFile(field, input);
@@ -1149,12 +1203,13 @@ export function createCms(options: CmsOptions) {
         issues: [{ path: field.path, code: 'max_items', message: `more than ${maxItems} items` }],
       });
     }
-    const raw = await m.upload(c, field, input.id, { ...file, alt }, recordCtx());
+    const w = warnings();
+    const raw = await m.upload(c, field, input.id, { ...file, alt }, writeCtx(w));
     const [added] = normalizeMediaItems([raw], m.name);
     if (!added) throw new CmsError('internal', `the ${m.name} media adapter returned an invalid item`);
     const items = await afterMediaWrite(c, field, input.id, 'uploadRecordMedia', [added.id]);
     const item = items?.find((i) => i.id === added.id) ?? { ...added, position: current.length };
-    return { id: input.id, field: field.path, item, items };
+    return { id: input.id, field: field.path, item, items, ...w.out() };
   }
 
   async function reorderRecordMedia(input: {
@@ -1163,7 +1218,7 @@ export function createCms(options: CmsOptions) {
     field: string;
     order: string[];
     baseRevision?: string;
-  }): Promise<{ id: string; field: string; items: MediaItem[] | null }> {
+  }): Promise<{ id: string; field: string; items: MediaItem[] | null; warnings?: RecordWarning[] }> {
     const { c, field, m } = await mediaTarget(input);
     const order = input.order;
     if (!Array.isArray(order) || order.length > 1000 || !order.every((x) => typeof x === 'string' && x.length > 0 && x.length <= 256)) {
@@ -1179,9 +1234,10 @@ export function createCms(options: CmsOptions) {
       });
     }
     if (order.every((x, i) => x === ids[i])) return { id: input.id, field: field.path, items: current };
-    await m.reorder(c, field, input.id, [...order], recordCtx());
+    const w = warnings();
+    await m.reorder(c, field, input.id, [...order], writeCtx(w));
     const items = await afterMediaWrite(c, field, input.id, 'reorderRecordMedia', [...order]);
-    return { id: input.id, field: field.path, items };
+    return { id: input.id, field: field.path, items, ...w.out() };
   }
 
   async function updateRecordMedia(input: {
@@ -1191,16 +1247,17 @@ export function createCms(options: CmsOptions) {
     mediaId: string;
     alt: string | null;
     baseRevision?: string;
-  }): Promise<{ id: string; field: string; item: MediaItem | null; items: MediaItem[] | null }> {
+  }): Promise<{ id: string; field: string; item: MediaItem | null; items: MediaItem[] | null; warnings?: RecordWarning[] }> {
     const { c, field, m } = await mediaTarget(input);
     const alt = altOrThrow(c, field, input.alt);
     const current = await galleryItems(c, field, input.id);
     if (!current.some((i) => i.id === input.mediaId)) {
       throw new CmsError('not_found', `no photo "${input.mediaId}" in "${field.path}" of entry "${input.id}"`);
     }
-    await m.update(c, field, input.id, input.mediaId, { alt }, recordCtx());
+    const w = warnings();
+    await m.update(c, field, input.id, input.mediaId, { alt }, writeCtx(w));
     const items = await afterMediaWrite(c, field, input.id, 'updateRecordMedia', [input.mediaId]);
-    return { id: input.id, field: field.path, item: items?.find((i) => i.id === input.mediaId) ?? null, items };
+    return { id: input.id, field: field.path, item: items?.find((i) => i.id === input.mediaId) ?? null, items, ...w.out() };
   }
 
   async function removeRecordMedia(input: {
@@ -1209,7 +1266,7 @@ export function createCms(options: CmsOptions) {
     field: string;
     mediaId: string;
     baseRevision?: string;
-  }): Promise<{ id: string; field: string; removed: string; items: MediaItem[] | null }> {
+  }): Promise<{ id: string; field: string; removed: string; items: MediaItem[] | null; warnings?: RecordWarning[] }> {
     // Hard rule, before anything else: AI never deletes, photos included.
     if (access.actor === 'ai') {
       throw new CmsError('forbidden', 'AI callers cannot delete photos', { reason: 'ai_cannot_delete' });
@@ -1219,8 +1276,9 @@ export function createCms(options: CmsOptions) {
     if (!current.some((i) => i.id === input.mediaId)) {
       throw new CmsError('not_found', `no photo "${input.mediaId}" in "${field.path}" of entry "${input.id}"`);
     }
+    const w = warnings();
     try {
-      await m.remove(c, field, input.id, input.mediaId, recordCtx());
+      await m.remove(c, field, input.id, input.mediaId, writeCtx(w));
     } catch (err) {
       // The file may be gone even though the row stayed: expire caches either way.
       if (toCmsError(err).code === 'partial_failure') {
@@ -1229,21 +1287,84 @@ export function createCms(options: CmsOptions) {
       throw err;
     }
     const items = await afterMediaWrite(c, field, input.id, 'removeRecordMedia', [input.mediaId]);
-    return { id: input.id, field: field.path, removed: input.mediaId, items };
+    return { id: input.id, field: field.path, removed: input.mediaId, items, ...w.out() };
   }
 
-  async function entryHistory(input: { collection: string; id: string; limit?: number }): Promise<{ entries: RecordHistoryEntry[] }> {
+  /**
+   * The changes of one entry, newest first (an audit trail kept by the
+   * adapter). The caller needs the read role on the collection and must be
+   * able to read the entry (the adapter's `get`, so the store's row rules
+   * apply); the store's own permissions on its history decide the rest.
+   */
+  async function entryHistory(input: { collection: string; id: string; limit?: number; cursor?: string }): Promise<{
+    entries: RecordHistoryEntry[];
+    next?: string;
+  }> {
     const { c, store } = recordCollectionOrThrow(input.collection);
     if (!store.history) throw new CmsError('unsupported', `the ${store.name} adapter has no record history`);
-    const limit = Math.min(Math.max(Math.trunc(input.limit ?? 20), 1), 100);
-    const entries = await store.history(c, input.id, { ...recordCtx(), limit });
-    const declared = new Set(c.fields.map((f) => f.path));
-    // The fence applies to history too: an audit trail may hold columns the schema does not expose.
-    return {
-      entries: (Array.isArray(entries) ? entries.slice(0, limit) : []).map((e) =>
-        e.changes ? { ...e, changes: e.changes.filter((ch) => declared.has(ch.path)) } : e,
-      ),
-    };
+    if (typeof input.id !== 'string' || input.id.length === 0 || input.id.length > 256) throw new CmsError('bad_request', 'input.id must be the id of an entry');
+    if (input.limit !== undefined && (!Number.isInteger(input.limit) || input.limit < 1)) throw new CmsError('bad_request', 'input.limit must be a positive integer');
+    const limit = Math.min(input.limit ?? HISTORY_DEFAULT_LIMIT, HISTORY_MAX_LIMIT);
+    if (input.cursor !== undefined && (typeof input.cursor !== 'string' || input.cursor.length === 0 || input.cursor.length > 2048)) {
+      throw new CmsError('bad_request', 'input.cursor must be the "next" of a previous page');
+    }
+    // Only the history of an entry the caller may read (row rules included).
+    if (!(await store.get(c, input.id, recordCtx()))) throw new CmsError('not_found', `no entry "${input.id}" in "${c.key}"`);
+    const raw = await store.history(c, input.id, { ...recordCtx(), limit, ...(input.cursor !== undefined ? { cursor: input.cursor } : {}) });
+    const page = Array.isArray(raw) ? { entries: raw } : raw && typeof raw === 'object' && Array.isArray(raw.entries) ? raw : null;
+    if (!page) throw new CmsError('internal', `the ${store.name} adapter returned an invalid history`);
+    const entries = page.entries.slice(0, limit).map((e) => cleanHistoryEntry(c, e)).filter((e): e is RecordHistoryEntry => e !== null);
+    return { entries, ...(typeof page.next === 'string' && page.next ? { next: page.next } : {}) };
+  }
+
+  /**
+   * An adapter's history entry, checked. The fence applies to history too: an
+   * audit trail may hold columns the schema does not expose, and photo
+   * actions only for declared galleries.
+   */
+  function cleanHistoryEntry(c: RecordCollectionDef, raw: unknown): RecordHistoryEntry | null {
+    if (raw == null || typeof raw !== 'object') return null;
+    const e = raw as Partial<RecordHistoryEntry>;
+    if (!HISTORY_OPS.includes(e.op as RecordHistoryOp) || typeof e.date !== 'string') return null;
+    const field = (path: string) => c.fields.find((f) => f.path === path);
+    const a = (e.actor ?? {}) as RecordHistoryEntry['actor'];
+    const text = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
+    const actor: RecordHistoryEntry['actor'] = {};
+    for (const k of ['id', 'email', 'name', 'label', 'onBehalfOf'] as const) {
+      const v = text(a[k]);
+      if (v) actor[k] = v;
+    }
+    if (a.via === 'host-session' || a.via === 'editor-session' || a.via === 'key') actor.via = a.via;
+    if (a.ai === true) actor.ai = true;
+    const out: RecordHistoryEntry = { date: e.date, op: e.op as RecordHistoryOp, actor };
+    if (text(e.id)) out.id = e.id as string;
+    if (text(e.revision)) out.revision = e.revision as string;
+    if (text(e.batchId)) out.batchId = e.batchId as string;
+    if (out.batchId && Number.isInteger(e.batchSize) && (e.batchSize as number) > 0) out.batchSize = e.batchSize as number;
+    if (out.op.startsWith('media_')) {
+      const m = e.media;
+      if (!m || field(m.field)?.kind !== 'gallery') return null;
+      const ids = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+      const alt = (v: unknown) => (typeof v === 'string' ? v : null);
+      out.media = { field: m.field, ids: ids(m.ids) };
+      if (m.alt) out.media.alt = { before: alt(m.alt.before), after: alt(m.alt.after) };
+      if (m.order) out.media.order = { before: ids(m.order.before), after: ids(m.order.after) };
+      return out;
+    }
+    out.changes = (Array.isArray(e.changes) ? e.changes : [])
+      .filter((ch) => ch && typeof ch.path === 'string' && field(ch.path) && field(ch.path)?.kind !== 'gallery')
+      .map((ch): RecordHistoryChange => {
+        const b = readStoredHistoryValue(ch.before);
+        const af = readStoredHistoryValue(ch.after);
+        return {
+          path: ch.path,
+          before: ch.redacted ? null : b.value,
+          after: ch.redacted ? null : af.value,
+          ...(ch.truncated || b.truncated || af.truncated ? { truncated: true as const } : {}),
+          ...(ch.redacted || b.redacted || af.redacted ? { redacted: true as const } : {}),
+        };
+      });
+    return out;
   }
 
   /* ------------------------------ bulk (v2) ------------------------------ */
@@ -1290,9 +1411,12 @@ export function createCms(options: CmsOptions) {
     c: RecordCollectionDef,
     op: 'updateEntries' | 'deleteEntries',
     items: BulkItem[],
-    write: (item: BulkItem) => Promise<string | undefined>,
+    write: (item: BulkItem, w: Warnings, batch: { id: string; ids: string[] }) => Promise<string | undefined>,
   ): Promise<BulkResult> {
     const results: BulkItemResult[] = [];
+    // Every history row of this call shares the batch id; `ids` lets an adapter read all "before" rows at once.
+    const batch = { id: globalThis.crypto.randomUUID(), ids: items.map((i) => i.id) };
+    const all = new Set<RecordWarning>();
     let stop: BulkItemResult | null = null;
     for (const item of items) {
       if (stop) {
@@ -1300,8 +1424,11 @@ export function createCms(options: CmsOptions) {
         continue;
       }
       try {
-        const revision = await write(item);
-        results.push(revision !== undefined ? { id: item.id, ok: true, revision } : { id: item.id, ok: true });
+        const w = warnings();
+        const revision = await write(item, w, batch);
+        const extra = w.out();
+        for (const code of extra.warnings ?? []) all.add(code);
+        results.push({ id: item.id, ok: true, ...(revision !== undefined ? { revision } : {}), ...extra });
       } catch (err) {
         const failure = itemFailure(item.id, err);
         results.push(failure);
@@ -1310,7 +1437,13 @@ export function createCms(options: CmsOptions) {
     }
     const written = results.filter((r) => r.ok).map((r) => r.id);
     if (written.length > 0) await afterRecordWrite({ op, collection: c.key, ids: written });
-    return { results, succeeded: written.length, failed: results.length - written.length };
+    return {
+      results,
+      succeeded: written.length,
+      failed: results.length - written.length,
+      ...(all.size > 0 ? { warnings: [...all] } : {}),
+      ...(written.length > 0 ? { batchId: batch.id } : {}),
+    };
   }
 
   /**
@@ -1350,8 +1483,8 @@ export function createCms(options: CmsOptions) {
         issues,
       });
     }
-    return runBulk(c, 'updateEntries', items, async (item) => {
-      const res = await store.update(c, item.id, values, recordCtx(item.baseRevision !== undefined ? { baseRevision: item.baseRevision } : undefined));
+    return runBulk(c, 'updateEntries', items, async (item, w, batch) => {
+      const res = await store.update(c, item.id, values, writeCtx(w, { baseRevision: item.baseRevision, batch }));
       // Written even if the adapter's answer is odd: report it as done (retrying would write twice).
       return typeof res?.revision === 'string' && res.revision ? res.revision : undefined;
     });
@@ -1369,8 +1502,8 @@ export function createCms(options: CmsOptions) {
     }
     if (!recordBulkConfig(c)?.delete) throw new CmsError('unsupported', `"${c.key}" does not allow deleting in bulk`);
     const items = bulkItems(input.items);
-    return runBulk(c, 'deleteEntries', items, async (item) => {
-      await removeWithPhotos(c, store, item.id, item.baseRevision);
+    return runBulk(c, 'deleteEntries', items, async (item, w, batch) => {
+      await removeWithPhotos(c, store, item.id, item.baseRevision, w, batch);
       return undefined;
     });
   }

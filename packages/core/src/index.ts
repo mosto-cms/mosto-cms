@@ -13,3 +13,4 @@ export * from './memory.js';
 export * from './records.js';
 export * from './record-memory.js';
 export * from './record-media.js';
+export * from './record-history.js';

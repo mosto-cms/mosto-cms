@@ -17,6 +17,7 @@ import {
   type StatusValue,
   type Values,
 } from '@mosto-cms/core';
+import { resolveHistory, type ResolvedHistory, type SupabaseHistoryOptions } from './history.js';
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -165,6 +166,11 @@ export type SupabaseCollectionMapping = {
   rights?: RightsRule | RightsProbe;
   /** Photos: one entry per `gallery` field of the collection (field path → where its photos live). */
   gallery?: Record<string, GalleryMapping>;
+  /**
+   * Record history of this collection: overrides the adapter's `history`
+   * option (any of its keys), or `false` to keep no history for it.
+   */
+  history?: Partial<SupabaseHistoryOptions> | false;
 };
 
 /** A mapping checked against the schema, with every default applied. */
@@ -192,6 +198,8 @@ export type ResolvedMapping = {
   readOnly: boolean;
   /** Gallery field path → its photos. */
   galleries: Map<string, ResolvedGallery>;
+  /** Where the record history goes, or null (no history). */
+  history: ResolvedHistory | null;
 };
 
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
@@ -215,9 +223,9 @@ function ident(value: unknown, where: string): string {
   return value;
 }
 
-function resolveOne(c: RecordCollectionDef, m: SupabaseCollectionMapping, where: string): ResolvedMapping {
+function resolveOne(c: RecordCollectionDef, m: SupabaseCollectionMapping, where: string, history?: SupabaseHistoryOptions): ResolvedMapping {
   if (m == null || typeof m !== 'object') throw new MappingError(`${where} must be an object`);
-  const known = new Set(['table', 'id', 'revision', 'scope', 'columns', 'search', 'relations', 'defaults', 'status', 'select', 'count', 'rights', 'gallery']);
+  const known = new Set(['table', 'id', 'revision', 'scope', 'columns', 'search', 'relations', 'defaults', 'status', 'select', 'count', 'rights', 'gallery', 'history']);
   for (const k of Object.keys(m)) if (!known.has(k)) throw new MappingError(`${where}.${k} is not a mapping option`);
   const table = ident(m.table, `${where}.table`);
   const id = ident(m.id ?? 'id', `${where}.id`);
@@ -330,6 +338,7 @@ function resolveOne(c: RecordCollectionDef, m: SupabaseCollectionMapping, where:
     rights,
     readOnly: false,
     galleries,
+    history: resolveHistory(history, m.history, c, where),
   };
 }
 
@@ -429,6 +438,7 @@ function deriveTarget(target: RecordCollectionDef, r: RelationMapping, where: st
     rights: null,
     readOnly: true,
     galleries: new Map(),
+    history: null,
   };
 }
 
@@ -438,7 +448,11 @@ function deriveTarget(target: RecordCollectionDef, r: RelationMapping, where: st
  * of something that is not a record collection, an unknown field, a field with
  * no column, a name that is not a plain identifier…
  */
-export function resolveMappings(schema: MostoCmsSchema, collections: Record<string, SupabaseCollectionMapping>): Map<string, ResolvedMapping> {
+export function resolveMappings(
+  schema: MostoCmsSchema,
+  collections: Record<string, SupabaseCollectionMapping>,
+  history?: SupabaseHistoryOptions,
+): Map<string, ResolvedMapping> {
   if (schema == null || !Array.isArray(schema.collections)) throw new MappingError('options.schema must be the site schema');
   if (collections == null || typeof collections !== 'object') throw new MappingError('options.collections must be an object');
   const out = new Map<string, ResolvedMapping>();
@@ -446,7 +460,7 @@ export function resolveMappings(schema: MostoCmsSchema, collections: Record<stri
     const c = getCollection(schema, key);
     if (!c) throw new MappingError(`collections.${key}: no collection "${key}" in the schema`);
     if (!isRecordCollection(c)) throw new MappingError(`collections.${key}: "${key}" is a file collection, not a record collection`);
-    out.set(key, resolveOne(c, m, `collections.${key}`));
+    out.set(key, resolveOne(c, m, `collections.${key}`, history));
   }
   // Relation targets: mapped explicitly, or derived (read-only) from `relations`.
   for (const [key, m] of Object.entries(collections)) {

@@ -251,10 +251,12 @@ export async function dispatch(cms: Cms, req: ProtocolRequest): Promise<unknown>
       if (i.limit !== undefined && typeof i.limit !== 'number') {
         throw new CmsError('bad_request', 'input.limit must be a number');
       }
+      const cursor = optStr(i.cursor, 'input.cursor');
       return cms.entryHistory({
         collection: str(i.collection, 'input.collection'),
         id: str(i.id, 'input.id'),
         ...(typeof i.limit === 'number' ? { limit: i.limit } : {}),
+        ...(cursor !== undefined ? { cursor } : {}),
       });
     }
     case 'uploadRecordMedia': {
