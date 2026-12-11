@@ -1,20 +1,28 @@
 /**
- * Transport-agnostic request handling for mosto-cms/1.
+ * Transport-agnostic request handling for mosto-cms/1 and mosto-cms/2.
  *
  * An HTTP transport (e.g. `POST /api/mosto-cms`) authenticates the caller,
  * builds a `Cms` scoped to that caller, then hands the parsed JSON body to
  * `handleRequest`. Input is validated here, so every transport gets the same
  * `bad_request` errors.
  */
-import { OPERATIONS, PROTOCOL_VERSION, type Change, type Cms, type OperationName } from './cms.js';
+import {
+  operationsFor,
+  PROTOCOL_VERSION,
+  type Change,
+  type Cms,
+  type OperationName,
+  type ProtocolVersion,
+} from './cms.js';
 import { CmsError, ERROR_HTTP_STATUS, toCmsError, type CmsErrorCode } from './errors.js';
+import type { Filter, QueryInput, Sort, Values } from './records.js';
 
 export type ProtocolRequest = { op: OperationName; input?: Record<string, unknown> };
 
-export type ProtocolSuccess = { ok: true; protocol: typeof PROTOCOL_VERSION; result: unknown };
+export type ProtocolSuccess = { ok: true; protocol: ProtocolVersion; result: unknown };
 export type ProtocolFailure = {
   ok: false;
-  protocol: typeof PROTOCOL_VERSION;
+  protocol: ProtocolVersion;
   error: { code: CmsErrorCode; message: string; details?: Record<string, unknown> };
 };
 export type ProtocolResponse = ProtocolSuccess | ProtocolFailure;
@@ -62,11 +70,56 @@ function changes(v: unknown): Change[] {
   });
 }
 
-/** Parse and validate a raw request body. Throws `bad_request`. */
-export function parseRequest(body: unknown): ProtocolRequest {
+function optBool(v: unknown, where: string): boolean | undefined {
+  if (v === undefined) return undefined;
+  if (typeof v !== 'boolean') throw new CmsError('bad_request', `${where} must be a boolean`);
+  return v;
+}
+
+/** Record values: an object of field path → value (checked against the schema by the Cms). */
+function values(v: unknown, where: string): Values {
+  const o = obj(v, where);
+  if (v == null) throw new CmsError('bad_request', `${where} must be an object`);
+  if (Object.keys(o).length > 500) throw new CmsError('too_large', 'at most 500 values per call');
+  return o as Values;
+}
+
+/** The query part of `queryEntries`; filters and sort are checked against the schema by the Cms. */
+function queryInput(i: Record<string, unknown>): QueryInput {
+  const q: QueryInput = {};
+  if (i.search !== undefined) {
+    if (typeof i.search !== 'string') throw new CmsError('bad_request', 'input.search must be a string');
+    q.search = i.search;
+  }
+  if (i.filters !== undefined) {
+    if (!Array.isArray(i.filters)) throw new CmsError('bad_request', 'input.filters must be an array');
+    q.filters = i.filters as Filter[];
+  }
+  if (i.sort !== undefined) {
+    if (!Array.isArray(i.sort)) throw new CmsError('bad_request', 'input.sort must be an array');
+    q.sort = i.sort as Sort[];
+  }
+  if (i.limit !== undefined) {
+    if (typeof i.limit !== 'number') throw new CmsError('bad_request', 'input.limit must be a number');
+    q.limit = i.limit;
+  }
+  const cursor = optStr(i.cursor, 'input.cursor');
+  if (cursor !== undefined) q.cursor = cursor;
+  const withTotal = optBool(i.withTotal, 'input.withTotal');
+  if (withTotal !== undefined) q.withTotal = withTotal;
+  return q;
+}
+
+/**
+ * Parse and validate a raw request body. Throws `bad_request`. Record
+ * operations exist only for `mosto-cms/2`: for a v1 client they are unknown
+ * ops, exactly as before they existed.
+ */
+export function parseRequest(body: unknown, protocol: ProtocolVersion = PROTOCOL_VERSION): ProtocolRequest {
   const b = obj(body, 'body');
-  if (typeof b.op !== 'string' || !(OPERATIONS as readonly string[]).includes(b.op)) {
-    throw new CmsError('bad_request', `unknown op "${String(b.op)}"`, { operations: [...OPERATIONS] });
+  const ops = operationsFor(protocol);
+  if (typeof b.op !== 'string' || !(ops as readonly string[]).includes(b.op)) {
+    throw new CmsError('bad_request', `unknown op "${String(b.op)}"`, { operations: [...ops] });
   }
   return { op: b.op as OperationName, input: obj(b.input, 'input') };
 }
@@ -139,6 +192,57 @@ export async function dispatch(cms: Cms, req: ProtocolRequest): Promise<unknown>
         ...(i.force === true ? { force: true } : {}),
       });
     }
+    case 'queryEntries': {
+      const locale = optStr(i.locale, 'input.locale');
+      const withPermissions = optBool(i.withPermissions, 'input.withPermissions');
+      return cms.queryEntries({
+        collection: str(i.collection, 'input.collection'),
+        ...queryInput(i),
+        ...(locale ? { locale } : {}),
+        ...(withPermissions ? { withPermissions } : {}),
+      });
+    }
+    case 'getEntry': {
+      const locale = optStr(i.locale, 'input.locale');
+      return cms.getEntry({ collection: str(i.collection, 'input.collection'), id: str(i.id, 'input.id'), ...(locale ? { locale } : {}) });
+    }
+    case 'createEntry': {
+      const locale = optStr(i.locale, 'input.locale');
+      return cms.createEntry({
+        collection: str(i.collection, 'input.collection'),
+        values: values(i.values, 'input.values'),
+        ...(locale ? { locale } : {}),
+      });
+    }
+    case 'updateEntry': {
+      const locale = optStr(i.locale, 'input.locale');
+      const baseRevision = optStr(i.baseRevision, 'input.baseRevision');
+      return cms.updateEntry({
+        collection: str(i.collection, 'input.collection'),
+        id: str(i.id, 'input.id'),
+        values: values(i.values, 'input.values'),
+        ...(baseRevision !== undefined ? { baseRevision } : {}),
+        ...(locale ? { locale } : {}),
+      });
+    }
+    case 'deleteEntry': {
+      const baseRevision = optStr(i.baseRevision, 'input.baseRevision');
+      return cms.deleteEntry({
+        collection: str(i.collection, 'input.collection'),
+        id: str(i.id, 'input.id'),
+        ...(baseRevision !== undefined ? { baseRevision } : {}),
+      });
+    }
+    case 'entryHistory': {
+      if (i.limit !== undefined && typeof i.limit !== 'number') {
+        throw new CmsError('bad_request', 'input.limit must be a number');
+      }
+      return cms.entryHistory({
+        collection: str(i.collection, 'input.collection'),
+        id: str(i.id, 'input.id'),
+        ...(typeof i.limit === 'number' ? { limit: i.limit } : {}),
+      });
+    }
   }
 }
 
@@ -151,13 +255,13 @@ export async function handleRequest(
   body: unknown,
 ): Promise<{ status: number; body: ProtocolResponse }> {
   try {
-    const result = await dispatch(cms, parseRequest(body));
-    return { status: 200, body: { ok: true, protocol: PROTOCOL_VERSION, result } };
+    const result = await dispatch(cms, parseRequest(body, cms.protocol));
+    return { status: 200, body: { ok: true, protocol: cms.protocol, result } };
   } catch (err) {
     const e = toCmsError(err);
     return {
       status: ERROR_HTTP_STATUS[e.code],
-      body: { ok: false, protocol: PROTOCOL_VERSION, error: e.toJSON() },
+      body: { ok: false, protocol: cms.protocol, error: e.toJSON() },
     };
   }
 }

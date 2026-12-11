@@ -1,0 +1,318 @@
+# Record collections
+
+**Status:** draft, protocol `mosto-cms/2`, implemented by `@mosto-cms/core` and `@mosto-cms/next`.
+Breaking changes before `1.0` are possible and will be listed in the changelog.
+
+A **file collection** keeps its entries in a JSON file of the site repository: every publish is
+a git commit. That is right for page copy and a handful of boats or tours. It is wrong for
+hundreds of rows edited every day by several people, with search, filters, typed columns and
+per-row permissions: that data lives in a database.
+
+A **record collection** (`"storage": "records"`, schema version 2) keeps its entries in the
+host app's own store, reached through a `RecordAdapter`. The schema, the fence, the validation
+and the protocol are the same for every store; the adapter only talks to the store.
+
+| | File collection | Record collection |
+|---|---|---|
+| Where entries live | a JSON file in the repo | the host's store (a table), via a `RecordAdapter` |
+| Saving | the editor's changes, all at once, in one commit (`publish`) | one entry at a time (`createEntry`, `updateEntry`, `deleteEntry`) |
+| Concurrency | `before` values, file revisions | the entry's `revision` (`baseRevision`) |
+| Field kinds | text, multiline, image, video, url, list, imageList | the same, plus number, boolean, select, date, relation |
+| Lists | every entry (`listEntries`) | search, filters, sort, cursor pages (`queryEntries`) |
+| Permissions | the caller's scope | the scope, the collection's `roles`, and the store's own rules (row-level security) |
+| History | git history, `revert` | the store's audit trail, if any (`entryHistory`) |
+| Clients | `mosto-cms/1` and `/2` | `mosto-cms/2` only |
+
+The full specification is section 7 of [`protocol.md`](protocol.md). Everything below uses fake
+data.
+
+---
+
+## 1. A worked example
+
+A small shop wants its catalogue in the CMS. Products live in its database; each product has a
+supplier. Two roles exist in the shop's own app: `editor` (everything) and `contributor` (may
+add and change products, not delete them).
+
+### 1.1 The schema (`mosto-cms.schema.json`)
+
+```json
+{
+  "version": 2,
+  "locales": ["en", "it"],
+  "collections": [
+    {
+      "key": "home",
+      "file": "content/home.json",
+      "idField": "id",
+      "type": "single",
+      "label": "Home page",
+      "fields": [{ "path": "en.hero.title", "kind": "text", "label": "Hero title" }]
+    },
+    {
+      "key": "products",
+      "storage": "records",
+      "label": { "en": "Products", "it": "Prodotti" },
+      "titleField": "{locale}.name",
+      "fields": [
+        { "path": "en.name", "kind": "text", "label": "Name (EN)", "required": true, "maxLength": 80 },
+        { "path": "it.name", "kind": "text", "label": "Name (IT)" },
+        { "path": "description", "kind": "multiline", "label": "Description" },
+        { "path": "price", "kind": "number", "label": "Price", "min": 0, "step": 0.01, "ai": { "locked": true } },
+        { "path": "stock", "kind": "number", "label": "Stock", "integer": true, "min": 0 },
+        {
+          "path": "state",
+          "kind": "select",
+          "label": "State",
+          "options": [
+            { "value": "draft", "label": "Draft" },
+            { "value": "live", "label": "Live" },
+            { "value": "retired", "label": "Retired" }
+          ]
+        },
+        { "path": "launchedOn", "kind": "date", "label": "Launch date" },
+        { "path": "supplier", "kind": "relation", "label": "Supplier", "target": "suppliers" },
+        { "path": "cover", "kind": "image", "label": "Cover" },
+        { "path": "updatedAt", "kind": "date", "time": true, "label": "Last change", "readOnly": true }
+      ],
+      "list": {
+        "columns": ["cover", "en.name", "state", "price", "stock"],
+        "search": ["en.name", "it.name", "description"],
+        "filters": [
+          { "field": "state", "op": "in" },
+          { "field": "supplier", "op": "eq" },
+          { "field": "price", "op": "range", "label": "Price" }
+        ],
+        "sort": { "fields": ["en.name", "price", "updatedAt"], "default": { "field": "updatedAt", "dir": "desc" } },
+        "pageSize": 25
+      },
+      "status": { "field": "state", "published": "live", "draft": "draft" },
+      "roles": { "read": ["editor", "contributor"], "write": ["editor", "contributor"], "delete": ["editor"] }
+    },
+    {
+      "key": "suppliers",
+      "storage": "records",
+      "label": "Suppliers",
+      "titleField": "name",
+      "fields": [{ "path": "name", "kind": "text", "label": "Name", "required": true }],
+      "list": { "search": ["name"], "sort": { "fields": ["name"], "default": { "field": "name", "dir": "asc" } } }
+    }
+  ]
+}
+```
+
+The schema says what can be edited and how it looks. Nothing in it says where products are
+stored: table names, columns, buckets and keys belong to the adapter configuration in the
+host's code, never to the schema.
+
+### 1.2 The host configuration (`mosto-cms.config.ts`)
+
+```ts
+import { defineMostoCms } from '@mosto-cms/next';
+import { githubAdapterFromEnv } from '@mosto-cms/adapter-github';
+import schema from './mosto-cms.schema.json';
+import { shopRecordAdapter } from './lib/cms-records';   // your RecordAdapter (section 3)
+import { currentShopUser } from './lib/auth';           // your own session
+
+export const cms = defineMostoCms({
+  schema,
+  adapter: (env) => githubAdapterFromEnv(env)!,         // file collections, as before
+  auth: {
+    // One login: the person signed in to the shop's app, with their roles.
+    async resolvePrincipal(request) {
+      const user = await currentShopUser(request);
+      if (!user) return null;
+      return { id: user.id, email: user.email, name: user.name, roles: user.roles };
+    },
+    signInUrl: '/sign-in',
+  },
+  records: {
+    adapter: shopRecordAdapter,
+    // After every record write: expire what shows products (a route handler: revalidateTag, not updateTag).
+    async revalidate({ collection }) {
+      const { revalidateTag } = await import('next/cache');
+      revalidateTag(`shop:${collection}`, { expire: 0 });
+    },
+  },
+});
+```
+
+Without `records`, record collections are hidden from every client, and nothing else changes.
+
+### 1.3 Calling it
+
+The admin, a script or a connected platform asks for `mosto-cms/2` with a header. Without it,
+the site answers exactly as before (no record collections, no record operations).
+
+```http
+POST /api/mosto-cms
+Content-Type: application/json
+X-Mosto-Protocol: mosto-cms/2
+
+{ "op": "queryEntries", "input": {
+    "collection": "products",
+    "search": "lamp",
+    "filters": [{ "field": "state", "op": "in", "value": ["live", "draft"] },
+                { "field": "price", "op": "range", "value": { "max": 300 } }],
+    "sort": [{ "field": "price", "dir": "asc" }],
+    "limit": 2, "withTotal": true, "withPermissions": true, "locale": "it" } }
+```
+
+```json
+{ "ok": true, "protocol": "mosto-cms/2", "result": {
+  "entries": [
+    { "id": "p-104", "title": "Lampada blu", "revision": "2026-03-02T09:14:11.120Z",
+      "values": { "en.name": "Blue lamp", "it.name": "Lampada blu", "price": 49.9, "stock": 12, "state": "live", "supplier": "s-7" },
+      "can": { "update": true, "remove": false } },
+    { "id": "p-212", "title": "Lampada da tavolo", "revision": "2026-03-01T17:40:02.004Z",
+      "values": { "en.name": "Desk lamp", "it.name": "Lampada da tavolo", "price": 89, "stock": 0, "state": "draft", "supplier": "s-2" },
+      "can": { "update": true, "remove": false } }
+  ],
+  "total": 5,
+  "next": "eyJvIjoyfQ" } }
+```
+
+Send `next` back as `cursor` for the following page. Then, to save one product:
+
+```json
+{ "op": "updateEntry", "input": { "collection": "products", "id": "p-212",
+  "values": { "stock": 30, "state": "live" }, "baseRevision": "2026-03-01T17:40:02.004Z" } }
+```
+
+The answer has the new `revision` and the saved entry. If someone saved `p-212` in between:
+`409 conflict` (re-read and retry). If the store refuses the row (the person may not change it):
+`403 forbidden`. A wrong value never reaches the store:
+
+```json
+{ "ok": false, "protocol": "mosto-cms/2", "error": { "code": "validation_failed",
+  "message": "1 invalid value for \"products\": stock expects a whole number",
+  "details": { "collection": "products", "issues": [{ "path": "stock", "code": "integer", "message": "expects a whole number" }] } } }
+```
+
+---
+
+## 2. What the core guarantees (whatever the adapter)
+
+- **The fence.** Only declared fields are written or returned. An undeclared path, a
+  `readOnly` field, or an `ai.locked` field written by AI is `field_not_editable`.
+- **Validation first.** Every value is checked against the schema (kind, required, lengths,
+  number range and step, integer, select options, date format) before the adapter is called;
+  all problems come back at once (`validation_failed`, `details.issues`). The store's own
+  constraints are a second check.
+- **Coarse access.** The caller's scope (`write`, `collections`, `actor`) and the collection's
+  `roles` are applied before the adapter is called.
+- **AI rules.** An AI caller never deletes (`forbidden`, whatever its scope), every AI write
+  names the person it acts for (`onBehalfOf`), and an AI update sends `baseRevision`.
+- **Queries** reach the adapter already checked: only declared filters and sort fields, values
+  of the right type, the default sort applied, `limit` between 1 and 200.
+- **Revalidation.** After each successful write, the host's `revalidate` hook gets
+  `{ op, collection, ids }`. A failing hook never turns a saved write into an error.
+- **Version negotiation.** `mosto-cms/1` clients never see record collections.
+
+---
+
+## 3. Writing a `RecordAdapter`
+
+```ts
+import type { RecordAdapter } from '@mosto-cms/core';
+
+interface RecordAdapter {
+  readonly name: string;
+  query(c, q: Query, ctx): Promise<{ entries: RecordEntry[]; total?: number; next?: string }>;
+  get(c, id, ctx): Promise<RecordEntry | null>;
+  create(c, values: Values, ctx): Promise<{ id: string; revision: string }>;
+  update(c, id, values: Values, ctx & { baseRevision? }): Promise<{ revision: string }>;
+  remove(c, id, ctx & { baseRevision? }): Promise<void>;
+  permissions?(c, ids, ctx): Promise<Record<string, { update: boolean; remove: boolean }>>;   // for the UI
+  history?(c, id, ctx & { limit }): Promise<RecordHistoryEntry[]>;                            // an audit trail
+}
+```
+
+`c` is the collection definition from the schema (`RecordCollectionDef`); map its `key` and its
+field paths to your tables and columns in the adapter's own configuration. `ctx.principal` is
+the caller (`id`, `email`, `name`, `roles`, `access`, `via`, `onBehalfOf`); `ctx.request` is
+the incoming request when there is one.
+
+**The contract** (the shared test suite checks every point):
+
+1. **The caller's own identity.** Run every call as the person in `ctx.principal`, with their
+   own session (for a database with row-level security: their own client), so the store's
+   rules decide row by row. Never use a key that bypasses those rules for a user-facing call.
+2. **A refused write never resolves.** When an update or delete changes zero rows, find out
+   why and throw a `CmsError`: `not_found` (no such row, or the caller cannot see it),
+   `conflict` (the row's revision is not `baseRevision`), `forbidden` (the caller may not
+   change it). With row-level security a refused UPDATE returns no error and no rows: check
+   the affected rows, always.
+3. **Revisions.** Every entry has an opaque `revision` string (an `updated_at` timestamp kept
+   by a trigger works). It MUST change on every successful update. With `baseRevision`, write
+   only if the row is still at it (`... where id = $1 and updated_at = $2`).
+4. **Partial updates.** `update` changes only the given fields. `null` clears a field.
+5. **Values** are keyed by field path and already validated: numbers are numbers, booleans
+   booleans, dates `YYYY-MM-DD` (or RFC 3339 with `time`), a relation is the target's id.
+   Return the same types (a numeric column as a JSON number, a date column as `YYYY-MM-DD`).
+6. **Queries.** Search: case-insensitive "contains" on any of the collection's `list.search`
+   fields (escape `%` and `_` in a SQL `LIKE`). Filters (all must match): `eq` (`null` means
+   "is empty"), `in`, `gte` and `lte` (inclusive), `range` (`min` and/or `max`, inclusive).
+   Sort in the given order, then by id ascending, so pages are stable. `limit` is the page size;
+   `next` is an opaque cursor (offset or keyset, your choice), absent on the last page;
+   `total` when asked (`withTotal`) and affordable.
+7. **Ids** are strings in the protocol: stringify numeric keys.
+8. **Errors.** Throw `CmsError` with `forbidden`, `conflict`, `not_found`, `validation_failed`
+   (a store constraint, with `details.issues` when you can map it to a field) or
+   `unsupported`. Anything else becomes `internal`.
+
+**Test it with the contract suite** (fake data, no network of its own):
+
+```ts
+// my-adapter.test.ts
+import { describe, it } from 'vitest';
+import { runRecordAdapterContract } from '@mosto-cms/core/testing';
+
+runRecordAdapterContract(
+  async (fixture) => {
+    // 1. create a fresh table for fixture.collection (key "items") and load fixture.rows (ids as given);
+    // 2. enforce the fixture rule in the STORE: role "editor" may do everything; role "contributor"
+    //    reads every row but creates, updates and deletes only rows whose `owner` is its principal id;
+    // 3. return the adapter (and how a principal becomes a call context, if it needs more than { principal }).
+    return { adapter: myAdapter(), ctxFor: (principal) => ({ principal }), teardown: () => dropTable() };
+  },
+  { describe, it, name: 'my adapter', timeout: 30_000 },
+);
+```
+
+`recordAdapterContract(setup)` returns the same cases as plain `{ name, run }` objects for any
+other runner; `recordContractFixture()` gives the fixture (schema, rows, principals) and
+`contractCanWrite(row, ctx)` the access rule as code. The core's own
+`createMemoryRecordAdapter({ rows, canRead, canWrite })` passes the suite: use it in tests and
+demos, and as a reference.
+
+---
+
+## 4. Building a client (an admin list and form)
+
+- Send `X-Mosto-Protocol: mosto-cms/2` on every call; check that the answer's `protocol` is
+  `mosto-cms/2`.
+- `describe` → collections with `storage` and, for records, `capabilities` (`create`,
+  `update`, `delete`, `history`, `permissions`): hide the buttons the caller cannot use.
+- `listEditableFields` → for each record collection `fields`, `titleField`, `status` and `list`
+  with every default applied (`columns`, `search`, `filters`, `sort`, `pageSize`).
+- List view: `queryEntries` with the search box, the declared filters, the sort, `limit` =
+  `pageSize`, `cursor` = the previous `next`. Ask `withPermissions: true` to grey out rows the
+  caller may not change (`can`); the store stays the real gate.
+- Form: `getEntry`, then `updateEntry` with only the changed fields and the `baseRevision`
+  you read. On `validation_failed` show each `details.issues[].message` next to its `path`; on
+  `conflict` offer to reload; on `forbidden` say the change was refused (never "saved").
+- A `relation` field: pick an entry of `target` with `queryEntries` on that collection.
+- `status`: one online/offline toggle that writes `status.published` or `status.draft` to
+  `status.field`.
+- `readOnly` fields: show them, never send them.
+
+---
+
+## 5. Media (planned)
+
+Record collections will store uploads in the host's storage (for example a bucket) through a
+`MediaAdapter` (`createUpload(target, file, ctx)` returning a signed URL or a path for a direct
+upload with the caller's own client, `remove(path, ctx)`, `publicUrl(path)`). The interface is
+exported from `@mosto-cms/core`; no implementation ships yet. Until then an `image` field of a
+record collection holds a URL or a path like any other.

@@ -16,6 +16,9 @@ import { useStore, useUi } from './context.js';
 import { FieldEditor } from './field-editor.js';
 import { entryKey, fieldDef, labelFor, prettyPath, siblingPaths, splitLocale, storedValue, type CollectionInfo, type FieldRef, type FieldValue } from './model.js';
 
+/** The admin speaks mosto-cms/1 (file collections only), so every kind it sees is one the page overlay knows. */
+const pageKind = (kind: ResolvedField['kind']): SelectedField['kind'] => kind as SelectedField['kind'];
+
 export type PreviewPage = { path: string; label?: string };
 
 /** Field names for the hover label on the page, keyed by `collection:path`. */
@@ -74,7 +77,7 @@ export function VisualMode({ pages, siteOrigin }: { pages: PreviewPage[]; siteOr
   // Every edit, from this panel or the forms, is mirrored on the page.
   useEffect(() => {
     store.previewSink.current = (ref: FieldRef, kind, value: FieldValue) => {
-      post({ type: 'mosto:set', v: MESSAGE_VERSION, field: { ...ref, kind }, value });
+      post({ type: 'mosto:set', v: MESSAGE_VERSION, field: { ...ref, kind: pageKind(kind) }, value });
     };
     return () => {
       store.previewSink.current = null;
@@ -122,7 +125,7 @@ export function VisualMode({ pages, siteOrigin }: { pages: PreviewPage[]; siteOr
         if (m.url) setCurrentPath(m.url);
         // The page was reloaded: show the unpublished edits on it again.
         for (const d of Object.values(draftsRef.current)) {
-          post({ type: 'mosto:set', v: MESSAGE_VERSION, field: { collection: d.collection, id: d.id, path: d.path, kind: d.kind }, value: d.value });
+          post({ type: 'mosto:set', v: MESSAGE_VERSION, field: { collection: d.collection, id: d.id, path: d.path, kind: pageKind(d.kind) }, value: d.value });
         }
       } else if (m.type === 'mosto:select') {
         const def = fieldDef(store.collections, m.field);
@@ -132,7 +135,7 @@ export function VisualMode({ pages, siteOrigin }: { pages: PreviewPage[]; siteOr
           return;
         }
         setNotEditable(false);
-        setSelected({ ...m.field, kind: def.kind, def, inline: m.inline === true });
+        setSelected({ ...m.field, kind: pageKind(def.kind), def, inline: m.inline === true });
         void store.loadEntry(m.field.collection, m.field.id);
       } else if (m.type === 'mosto:edit') {
         // A text typed in place on the page: it becomes a draft like any edit.

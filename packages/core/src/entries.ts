@@ -7,7 +7,7 @@
  * addressed by the collection key.
  */
 import { CmsError } from './errors.js';
-import type { CollectionDef } from './schema.js';
+import type { FileCollectionDef } from './schema.js';
 
 export type Entry = Record<string, unknown>;
 
@@ -25,7 +25,7 @@ function detectIndent(text: string): string | number {
   return ws.includes('\t') ? '\t' : ws.length;
 }
 
-export function parseCollectionFile(c: CollectionDef, text: string): CollectionDoc {
+export function parseCollectionFile(c: FileCollectionDef, text: string): CollectionDoc {
   let data: unknown;
   try {
     data = JSON.parse(text);
@@ -59,14 +59,14 @@ export function serializeCollectionFile(doc: CollectionDoc): string {
   return JSON.stringify(value, null, doc.indent) + (doc.trailingNewline ? '\n' : '');
 }
 
-export function entryId(c: CollectionDef, entry: Entry): string {
+export function entryId(c: FileCollectionDef, entry: Entry): string {
   const raw = entry[c.idField];
   if (raw != null && raw !== '') return String(raw);
   if (c.type === 'single') return c.key;
   throw new CmsError('internal', `${c.file}: an entry has no "${c.idField}"`);
 }
 
-export function findEntry(c: CollectionDef, doc: CollectionDoc, id: string): Entry {
+export function findEntry(c: FileCollectionDef, doc: CollectionDoc, id: string): Entry {
   const entry = doc.entries.find((e) => entryId(c, e) === id);
   if (!entry) throw new CmsError('not_found', `no entry "${id}" in "${c.key}"`);
   return entry;

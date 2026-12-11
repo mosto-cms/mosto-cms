@@ -6,6 +6,7 @@
  */
 import { CmsError } from './errors.js';
 import {
+  isFileCollection,
   SCHEMA_VERSION,
   validateSchema,
   type CollectionType,
@@ -15,7 +16,8 @@ import {
   type MostoCmsSchema,
 } from './schema.js';
 
-export type LegacyFieldKind = 'text' | 'multiline' | 'image' | 'video' | 'list' | 'imageList';
+const LEGACY_KINDS = ['text', 'multiline', 'image', 'video', 'list', 'imageList'] as const;
+export type LegacyFieldKind = (typeof LEGACY_KINDS)[number];
 
 export type LegacySchema = {
   collections: Array<{
@@ -91,18 +93,23 @@ export function fromLegacySchema(
 /** Back to the legacy shape. Lossless for schemas converted from it; v1-only data is dropped. */
 export function toLegacySchema(schema: MostoCmsSchema): LegacySchema {
   return {
-    collections: schema.collections.map((c) => ({
-      key: c.key,
-      file: c.file,
-      idField: c.idField,
-      label: c.label,
-      fields: c.fields.map((f) => {
-        if (f.kind === 'url') {
-          throw new CmsError('unsupported', `field "${f.path}": kind "url" has no legacy equivalent`);
-        }
-        return { path: f.path, kind: f.kind, label: f.label };
-      }),
-    })),
+    collections: schema.collections.map((c) => {
+      if (!isFileCollection(c)) {
+        throw new CmsError('unsupported', `collection "${c.key}": record collections have no legacy equivalent`);
+      }
+      return {
+        key: c.key,
+        file: c.file,
+        idField: c.idField,
+        label: c.label,
+        fields: c.fields.map((f) => {
+          if (!(LEGACY_KINDS as readonly string[]).includes(f.kind)) {
+            throw new CmsError('unsupported', `field "${f.path}": kind "${f.kind}" has no legacy equivalent`);
+          }
+          return { path: f.path, kind: f.kind as LegacyFieldKind, label: f.label };
+        }),
+      };
+    }),
   };
 }
 

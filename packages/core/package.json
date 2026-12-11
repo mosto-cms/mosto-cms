@@ -1,7 +1,7 @@
 {
   "name": "@mosto-cms/core",
   "version": "0.1.0-alpha.4",
-  "description": "Mosto CMS core: schema format and validation, field addressing, the field fence and the mosto-cms/1 protocol operations. No dependencies.",
+  "description": "Mosto CMS core: schema format and validation, field addressing, the field fence, the mosto-cms/1 and /2 protocol operations and the record adapter contract. No dependencies.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -17,6 +17,11 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./testing": {
+      "mosto-cms-source": "./src/testing/record-contract.ts",
+      "types": "./dist/testing/record-contract.d.ts",
+      "default": "./dist/testing/record-contract.js"
+    },
     "./schema.json": "./schema.json"
   },
   "files": ["dist", "schema.json"],
@@ -26,6 +31,10 @@
       ".": {
         "types": "./dist/index.d.ts",
         "default": "./dist/index.js"
+      },
+      "./testing": {
+        "types": "./dist/testing/record-contract.d.ts",
+        "default": "./dist/testing/record-contract.js"
       },
       "./schema.json": "./schema.json"
     }

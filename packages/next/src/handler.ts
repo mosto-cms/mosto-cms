@@ -36,17 +36,29 @@
  * sends an `Origin`, come from the site itself or an allowed origin
  * (cross-site request forgery protection on top of SameSite cookies).
  * A caller may send `X-Mosto-Actor: ai` to act as AI (never the other way).
+ *
+ * Protocol version: a client that sends `X-Mosto-Protocol: mosto-cms/2` gets
+ * mosto-cms/2 (record collections and their operations, when the site
+ * configures `records`); every other client gets mosto-cms/1, unchanged.
+ * An AI caller with a connector key names the person it acts for with
+ * `X-Mosto-On-Behalf-Of: <email>` (recorded, not verified: the key is the
+ * credential); a session caller acting as AI acts for itself.
  */
 import {
   CmsError,
   createCms,
   handleRequest,
   mediaConfig,
+  negotiateProtocol,
+  PROTOCOL_HEADER,
   PROTOCOL_VERSION,
+  PROTOCOL_VERSION_2,
   toCmsError,
   ERROR_HTTP_STATUS,
   type Access,
+  type Principal,
   type ProtocolResponse,
+  type ProtocolVersion,
 } from '@mosto-cms/core';
 import { isAllowedOrigin, verifyConnectorKey } from '@mosto-cms/auth';
 
@@ -59,7 +71,15 @@ import type { MostoCmsSite } from './site.js';
 export type RouteContext = { params: Promise<Record<string, string | string[] | undefined>> };
 export type RouteHandler = (request: Request, context: RouteContext) => Promise<Response>;
 
-type Caller = { access: Access; author: { name: string; email: string }; via: 'key' | 'host' | 'session'; keyId?: string };
+type Caller = {
+  access: Access;
+  author: { name: string; email: string };
+  via: 'key' | 'host' | 'session';
+  keyId?: string;
+  /** The host's user id and roles (host sessions only). */
+  id?: string;
+  roles?: string[];
+};
 
 const WRITE_OPS = new Set(['publish', 'revert', 'uploadAsset']);
 
@@ -70,9 +90,31 @@ function respond(status: number, body: unknown): Response {
   });
 }
 
-function errorResponse(err: unknown): Response {
+function errorResponse(err: unknown, protocol: ProtocolVersion = PROTOCOL_VERSION): Response {
   const e = toCmsError(err);
-  return respond(ERROR_HTTP_STATUS[e.code], { ok: false, protocol: PROTOCOL_VERSION, error: e.toJSON() });
+  return respond(ERROR_HTTP_STATUS[e.code], { ok: false, protocol, error: e.toJSON() });
+}
+
+const ON_BEHALF_OF_HEADER = 'x-mosto-on-behalf-of';
+
+/** The caller as the record adapter sees it. */
+function principalOf(caller: Caller, request: Request): Omit<Principal, 'access'> {
+  const ai = caller.access.actor === 'ai';
+  let onBehalfOf: string | undefined;
+  if (ai) {
+    if (caller.via === 'key') {
+      const h = request.headers.get(ON_BEHALF_OF_HEADER)?.trim();
+      if (h && h.length <= 320 && !/[\r\n]/.test(h)) onBehalfOf = h;
+    } else onBehalfOf = caller.author.email;
+  }
+  return {
+    id: caller.via === 'key' ? `key:${caller.keyId ?? ''}` : (caller.id ?? caller.author.email),
+    email: caller.author.email,
+    name: caller.author.name,
+    roles: caller.roles ?? [],
+    via: caller.via === 'key' ? 'key' : caller.via === 'host' ? 'host-session' : 'editor-session',
+    ...(onBehalfOf ? { onBehalfOf } : {}),
+  };
 }
 
 /** The sub-route after the mount point (`[]` for the protocol itself). */
@@ -118,7 +160,7 @@ async function authenticate(site: MostoCmsSite, request: Request): Promise<Calle
   const host = await site.resolveHostPrincipal(request);
   if (host) {
     assertSessionRequest(site, request);
-    return { via: 'host', access: host.access, author: { name: host.name, email: host.email } };
+    return { via: 'host', access: host.access, author: { name: host.name, email: host.email }, roles: host.roles, ...(host.id ? { id: host.id } : {}) };
   }
   const session = site.editorLoginEnabled ? site.editorAuth().getSession(request) : null;
   if (!session) throw new CmsError('unauthorized', 'sign in or send a connector key');
@@ -156,6 +198,7 @@ async function readJson(request: Request, limit: number): Promise<unknown> {
 async function protocol(site: MostoCmsSite, request: Request): Promise<Response> {
   let cms;
   let body: unknown;
+  const version = negotiateProtocol(request.headers.get(PROTOCOL_HEADER));
   try {
     const schema = site.getSchema();
     const caller = await authenticate(site, request);
@@ -163,9 +206,24 @@ async function protocol(site: MostoCmsSite, request: Request): Promise<Response>
       caller.access = { ...caller.access, actor: 'ai' };
     }
     body = await readJson(request, maxBodyBytes(site));
-    cms = createCms({ schema, adapter: site.getAdapter(), access: caller.access, author: caller.author });
+    const records = version === PROTOCOL_VERSION_2 ? site.getRecordAdapter() : null;
+    cms = createCms({
+      schema,
+      adapter: site.getAdapter(),
+      access: caller.access,
+      author: caller.author,
+      ...(version === PROTOCOL_VERSION_2
+        ? {
+            protocol: version,
+            principal: principalOf(caller, request),
+            request,
+            ...(records ? { records } : {}),
+            ...(site.recordRevalidate ? { revalidate: site.recordRevalidate } : {}),
+          }
+        : {}),
+    });
   } catch (err) {
-    return errorResponse(err);
+    return errorResponse(err, version);
   }
   const { status, body: out } = await handleRequest(cms, body);
   if (!out.ok && status >= 500) {
@@ -213,6 +271,8 @@ export function createRouteHandlers(site: MostoCmsSite): { GET: RouteHandler; PO
             name: 'mosto-cms',
             protocol: PROTOCOL_VERSION,
             auth: ['connector-key', ...(site.hasHostAuth ? ['host-session'] : []), ...(site.editorLoginEnabled ? ['editor-session'] : [])],
+            // Announced only by sites with record collections, so older answers stay identical.
+            ...(site.hasRecords ? { protocols: [PROTOCOL_VERSION, PROTOCOL_VERSION_2] } : {}),
           },
         });
       }

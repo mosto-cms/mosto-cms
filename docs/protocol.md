@@ -1,4 +1,4 @@
-# The `mosto-cms/1` protocol
+# The `mosto-cms` protocol (`mosto-cms/1` and `mosto-cms/2`)
 
 **Status:** draft for v0, implemented by `@mosto-cms/core`. Breaking changes before `1.0` are
 possible and will be listed in the changelog.
@@ -11,6 +11,11 @@ site's own `/admin`, a platform connected with a key, a script, an AI client. It
 3. the **operations** (seven, plus `history` and `revert`);
 4. an **HTTP transport** with standard errors;
 5. the **visual editor messages** exchanged between the admin and the site page.
+
+`mosto-cms/2` (section 7) adds **record collections**: entries that live in the host app's own
+store (a database table) instead of a JSON file, with typed fields, search, filters, sorting,
+pagination, and per-entry create, update and delete. A client gets `mosto-cms/2` only when it
+asks for it; every other client gets `mosto-cms/1`, unchanged.
 
 The words MUST, SHOULD and MAY are used as in RFC 2119.
 
@@ -70,7 +75,7 @@ that every client reads. A JSON Schema for editors is published at
 
 | Property | Required | Meaning |
 |---|---|---|
-| `version` | yes | Always `1` for this protocol. |
+| `version` | yes | `1`, or `2` for a schema with record collections (section 7). A v2 schema with file collections only behaves exactly like a v1 schema. |
 | `locales` | yes | Locale codes of the site, at least one, no duplicates. |
 | `defaultLocale` | no | One of `locales`. Default: the first locale. |
 | `site` | no | `{ name, url }`, informational. |
@@ -117,8 +122,9 @@ Kinds in v1:
 
 For every string kind except `multiline`, line breaks are invalid. Control characters are
 always invalid. `image`, `video`, `url` and `imageList` values MUST NOT use the `javascript:`,
-`vbscript:` or `data:` schemes. Planned for v2: `richtext`, `number`, `boolean`, `date`,
-`select`, `object`.
+`vbscript:` or `data:` schemes. Record collections (schema version 2) add `number`,
+`boolean`, `select`, `date` and `relation` (section 7.2); file collections keep the kinds
+above. Planned: `richtext`, `object`.
 
 **Locales.** A field whose first path segment is one of `locales` belongs to that locale
 (`it.hero.title`). Other fields are shared (`hero.video`, `price`). Clients MAY show locales
@@ -263,6 +269,7 @@ Responses always use this envelope:
 | `conflict` | 409 | The content changed since the caller read it. Re-read and retry. |
 | `too_large` | 413 | Upload over `maxBytes`, or too many changes in one call (max 500). |
 | `invalid_value` | 422 | The value does not fit the field. |
+| `validation_failed` | 422 | v2 record writes: one or more values do not fit the schema; `details.issues` lists each one (`{ path, code, message }`). |
 | `unsupported` | 422 | Unsupported media type, or an operation the storage cannot do (history on a plain file system). |
 | `invalid_schema` | 500 | The site's schema file is invalid; `details.issues` lists every problem. |
 | `internal` | 500 | Anything else, including the storage refusing the site's own credentials. |
@@ -385,3 +392,194 @@ behaviour of earlier versions.
   with `invalid_schema`.
 - Editor messages carry `v`; a side receiving a higher `v` than it supports SHOULD ignore the
   message.
+- `mosto-cms/2` is negotiated per request (section 7.1). A server MUST answer a client that does
+  not ask for it exactly as `mosto-cms/1`.
+
+---
+
+## 7. `mosto-cms/2`: record collections
+
+A **record collection** holds entries that live in the host app's own store (for example a
+database table with its own row-level security), reached through a `RecordAdapter` the host
+configures. The schema still says WHAT is editable and how it looks; WHERE the entries live
+(tables, columns, buckets) is adapter configuration in the host app and MUST NOT appear in the
+schema. A worked example and the adapter contract are in [`docs/records.md`](records.md).
+
+### 7.1 Negotiation
+
+A client says which versions it speaks with a request header:
+
+```
+X-Mosto-Protocol: mosto-cms/2
+```
+
+(a comma-separated list is accepted: `mosto-cms/2, mosto-cms/1`; the highest known version wins).
+The answer envelope carries the version used: `"protocol": "mosto-cms/2"`.
+
+Without the header, or with an unknown value, the server MUST answer as `mosto-cms/1`, byte for
+byte as before record collections existed: record collections do not exist for that client
+(not in `describe`, not in `listEditableFields`, `not_found` when named), the record operations
+are unknown ops (`bad_request`), and `describe` reports `schemaVersion: 1`. A client that maps
+unknown field kinds to text (as v1 clients may) therefore never sees a number or a boolean it
+could corrupt.
+
+Record collections are also hidden from `mosto-cms/2` clients when the site has no record
+adapter configured (`describe` → `capabilities.records: false`). The discovery route
+(`GET /api/mosto-cms`) of a site with record collections lists
+`"protocols": ["mosto-cms/1", "mosto-cms/2"]`.
+
+### 7.2 Schema version 2
+
+```json
+{
+  "version": 2,
+  "locales": ["en"],
+  "collections": [
+    { "key": "pages", "file": "content/pages.json", "idField": "id", "type": "single", "label": "Pages", "fields": [] },
+    {
+      "key": "products",
+      "storage": "records",
+      "label": "Products",
+      "titleField": "title",
+      "fields": [
+        { "path": "title", "kind": "text", "label": "Title", "required": true, "maxLength": 120 },
+        { "path": "price", "kind": "number", "label": "Price", "min": 0, "step": 1 },
+        { "path": "state", "kind": "select", "label": "State",
+          "options": [{ "value": "available", "label": "Available" }, { "value": "sold", "label": "Sold" }] },
+        { "path": "supplier", "kind": "relation", "label": "Supplier", "target": "suppliers" },
+        { "path": "online", "kind": "boolean", "label": "Online" },
+        { "path": "updatedAt", "kind": "date", "time": true, "label": "Updated", "readOnly": true }
+      ],
+      "list": {
+        "columns": ["title", "state", "price", "online"],
+        "search": ["title"],
+        "filters": [{ "field": "state", "op": "in" }, { "field": "price", "op": "range" }],
+        "sort": { "fields": ["price", "updatedAt"], "default": { "field": "updatedAt", "dir": "desc" } },
+        "pageSize": 25
+      },
+      "status": { "field": "online", "published": true, "draft": false },
+      "roles": { "read": ["editor", "contributor"], "write": ["editor", "contributor"], "delete": ["editor"] }
+    },
+    { "key": "suppliers", "storage": "records", "label": "Suppliers", "fields": [{ "path": "name", "kind": "text", "label": "Name" }] }
+  ]
+}
+```
+
+**Collections.** `storage` is `"file"` (the default: every v1 collection) or `"records"`.
+Record collections need `"version": 2`, have no `file`, are always lists (`type` absent or
+`"list"`), and MAY carry `idField` (informational: ids are opaque strings to the CMS), `list`,
+`status` and `roles`. On file collections these blocks, and the record-only field properties
+below, are ignored, as v1 always ignored unknown properties.
+
+**Field kinds of record collections** (every v1 kind is also allowed):
+
+| Kind | Value | Properties |
+|---|---|---|
+| `number` | finite number | `min`, `max` (inclusive), `step` (the value is `min` or 0 plus a whole multiple of `step`), `integer` |
+| `boolean` | `true` / `false` | |
+| `select` | one option `value` (string) | `options`: `[{ value, label }]`, required, unique values |
+| `date` | `YYYY-MM-DD` (a real calendar date) | `time: true`: an RFC 3339 date-time with offset (`2026-12-11T10:00:00Z`) |
+| `relation` | the id (string) of one entry of `target` | `target`: key of a record collection of the same schema, required |
+
+Every field of a record collection MAY be `readOnly: true`: shown, filtered and sorted, never
+written by the CMS (a store-managed `updatedAt`, a computed value). `null` clears an optional
+field; for a `required` field `null`, `""` and `[]` are invalid.
+
+**`list`** (every name is a declared field path):
+
+| Property | Meaning |
+|---|---|
+| `columns` | Columns of the list view. Default: up to 4 fields of a scalar kind, in order. |
+| `search` | Fields matched by the search box: `text`, `multiline`, `url`, `select`. None: no search. |
+| `filters` | `[{ field, op, label? }]`, the only filters `queryEntries` accepts. `op` per kind: `eq` (text, url, select, relation, boolean, number, date), `in` (text, select, relation, number), `gte`, `lte`, `range` (number, date). |
+| `sort` | `{ fields, default? }`: the fields a list may be sorted by (`text`, `url`, `number`, `boolean`, `select`, `date`, `relation`) and the default order `{ field, dir }`. |
+| `pageSize` | 1-200, default 25. |
+
+**`status`** maps the entry's public state onto one `boolean` or `select` field, so every client
+shows the same online/offline toggle: `{ field, published, draft }` with two distinct values of
+that field. It is business data saved with `updateEntry`, not an editor draft.
+
+**`roles`** `{ read?, write?, delete? }`: lists of the host's role names. A missing list means no
+restriction; a caller passes when one of its roles is in the list. Writing and deleting also
+need `read`. These are coarse rules in front of the store: the store's own permissions
+(row-level security) stay the real gate, entry by entry. A caller with no roles (a connector
+key, an editor signed in with the CMS's own login) only passes absent lists.
+
+### 7.3 Operations
+
+| Operation | Input | Result |
+|---|---|---|
+| `queryEntries` | `{ collection, search?, filters?, sort?, limit?, cursor?, withTotal?, withPermissions?, locale? }` | `{ entries: RecordEntry[], total?, next? }` |
+| `getEntry` | `{ collection, id, locale? }` | `RecordEntry` |
+| `createEntry` | `{ collection, values, locale? }` | `{ id, revision, entry: RecordEntry \| null }` |
+| `updateEntry` | `{ collection, id, values, baseRevision?, locale? }` | `{ id, revision, entry: RecordEntry \| null }` |
+| `deleteEntry` | `{ collection, id, baseRevision? }` | `{ id, deleted: true }` |
+| `entryHistory` | `{ collection, id, limit? }` | `{ entries: [{ revision?, date, op, actor, changes? }] }`, newest first (`unsupported` without store history) |
+
+```ts
+type RecordValue = string | number | boolean | string[] | null;
+type Values = Record<string, RecordValue>;            // flat, keyed by field path: { "title": "…", "price": 10 }
+type RecordEntry = {
+  id: string; values: Values; revision: string;
+  title?: string;                                     // from titleField ({locale} replaced), else the first text field, else the id
+  can?: { update: boolean; remove: boolean };         // with withPermissions: true
+};
+type Filter =
+  | { field: string; op: 'eq'; value: string | number | boolean | null }   // null: "is empty"
+  | { field: string; op: 'in'; value: Array<string | number> }             // 1-100 values
+  | { field: string; op: 'gte' | 'lte'; value: string | number }
+  | { field: string; op: 'range'; value: { min?: string | number; max?: string | number } };
+type Sort = { field: string; dir: 'asc' | 'desc' };    // at most 3
+```
+
+`describe` (v2) gives each collection its `storage` and, for record collections, the caller's
+`capabilities` (`query`, `create`, `update`, `delete`, `history`, `permissions`);
+`capabilities.records`; `access.roles`; the v2 operation names. `listEditableFields` (v2) gives
+file collections `storage: "file"` and record collections
+`{ key, storage: "records", type: "list", label, description?, idField?, titleField?, fields, list, status?, capabilities }`
+with every `list` default applied.
+
+File operations (`listEntries`, `getField`, `previewChange`, `publish`, `revert`) on a record
+collection, and record operations on a file collection, are `unsupported`.
+
+### 7.4 Rules
+
+- **Fence first.** In `values`, a path that is not a declared field, a `readOnly` field, or an
+  `ai.locked` field written by an AI caller is `field_not_editable` (`details.reason`:
+  `read_only`, `ai_locked`). Nothing is written.
+- **Validation before the store.** Every value is checked against its field (kind, `required`,
+  `maxLength`, `maxItems`, `min`, `max`, `step`, `integer`, select options, date format, single
+  line, URL schemes) BEFORE the adapter is called. All problems are reported at once:
+  `validation_failed` with `details.issues: [{ path, code, message }]`, `code` one of
+  `required`, `type`, `min`, `max`, `step`, `integer`, `option`, `format`, `max_length`,
+  `max_items`, `single_line`, `control_chars`, `scheme`. On `createEntry` every `required`
+  writable field must be given. Store constraints are a second check (an adapter MAY answer
+  `validation_failed` too).
+- **Reads are fenced too.** Only declared fields leave the server, whatever the store returns.
+- **Queries** accept only the filters (field + op) and sort fields declared in `list`, with
+  values that fit the field (`bad_request` otherwise). Without `sort`, the default order
+  applies; ties are broken by id, so pages are stable. `limit` defaults to `pageSize` and is
+  capped at 200. `next` is an opaque cursor: send it back as `cursor` for the next page; it is
+  absent on the last page. `total` is returned when the store can count (ask with `withTotal`).
+  Search is a case-insensitive "contains" over the `search` fields.
+- **Optimistic locking.** Every entry has an opaque `revision` (for example its `updated_at`).
+  `updateEntry` and `deleteEntry` MAY send the `baseRevision` they read; if the entry moved
+  since, `conflict` and nothing is written. Without it the last write wins. Updates are
+  partial: only the given fields change.
+- **A refused write is never "saved".** When the store changes nothing (its permissions refuse
+  the row, the revision moved, the entry is gone or not visible), the answer is `forbidden`,
+  `conflict` or `not_found`, never a success.
+- **Access.** On top of the v1 scope (`write`, `collections`, `actor`), the collection's `roles`
+  apply (`forbidden`, `details.reason: "role"`). Collections the caller may not read are not
+  listed by `describe`.
+- **AI callers** (`actor: "ai"`): MUST NOT delete, whatever the scope (`deleteEntry` is
+  `forbidden`, `details.reason: "ai_cannot_delete"`, and `capabilities.delete` is false); every
+  write MUST name the person it acts for (`onBehalfOf`; otherwise `forbidden`,
+  `details.reason: "ai_needs_on_behalf_of"`) and an update MUST send `baseRevision`. Over HTTP a
+  connector key acting as AI names the person with `X-Mosto-On-Behalf-Of: <email>`; a session
+  caller acting as AI acts for itself. The person is recorded (history, audit), not verified:
+  the key stays the credential.
+- **Writes are per entry.** Record writes do not go through `publish` and make no commit. After
+  each successful write the server calls the host's revalidation hook with
+  `{ op: "createEntry" | "updateEntry" | "deleteEntry", collection, ids }`; a failed hook is
+  logged and the write stays a success.

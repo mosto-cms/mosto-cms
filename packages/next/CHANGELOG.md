@@ -1,5 +1,16 @@
 # @mosto-cms/next
 
+## Unreleased
+
+### Patch Changes
+
+- Record collections: `defineMostoCms({ records: { adapter, revalidate } })`. The route
+  handler negotiates `mosto-cms/2` (`X-Mosto-Protocol`), passes the caller to the record adapter
+  (a host user with their roles; a connector key acting as AI names the person with
+  `X-Mosto-On-Behalf-Of`) and calls `revalidate({ op, collection, ids })` after each record
+  write. Clients that do not ask for `mosto-cms/2` get exactly the previous answers. See
+  docs/records.md.
+
 ## 0.1.0-alpha.4
 
 ### Patch Changes

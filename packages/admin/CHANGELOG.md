@@ -1,5 +1,12 @@
 # @mosto-cms/admin
 
+## Unreleased
+
+### Patch Changes
+
+- Type-only update for the wider field kinds of `@mosto-cms/core` (the admin speaks
+  `mosto-cms/1` and never receives record collections). No behaviour change.
+
 ## 0.1.0-alpha.4
 
 ### Patch Changes
