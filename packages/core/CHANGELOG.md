@@ -1,5 +1,18 @@
 # @mosto-cms/core
 
+## Unreleased
+
+### Patch Changes
+
+- Record collections (schema version 2, protocol `mosto-cms/2`): `storage: "records"`, the
+  kinds `number`, `boolean`, `select`, `date`, `relation`, the `list`, `status` and `roles`
+  blocks; the operations `queryEntries`, `getEntry`, `createEntry`, `updateEntry`,
+  `deleteEntry`, `entryHistory`; validation before the store (`validation_failed`); AI never
+  deletes and names who it acts for; `RecordAdapter`, `MediaAdapter` (interface),
+  `createMemoryRecordAdapter` and the contract suite in `@mosto-cms/core/testing`. Clients ask
+  for `mosto-cms/2` with `X-Mosto-Protocol`; every other client gets `mosto-cms/1` unchanged.
+  `CollectionDef` is now `FileCollectionDef | RecordCollectionDef`. See docs/records.md.
+
 ## 0.1.0-alpha.4
 
 ### Patch Changes

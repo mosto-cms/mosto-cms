@@ -17,6 +17,8 @@ import {
   type Access,
   type ContentAdapter,
   type MostoCmsSchema,
+  type RecordAdapter,
+  type RecordWriteEvent,
 } from '@mosto-cms/core';
 import {
   createEditorAuth,
@@ -103,6 +105,11 @@ export type MostoCmsOptions = {
   allowedOrigins?: string[];
   /** Runs after every successful write. Default: `nextRevalidator()`. False to disable. */
   revalidate?: Revalidator | false;
+  /**
+   * Record collections (schema v2, `storage: "records"`): where they live.
+   * Without it, record collections are hidden. See docs/records.md.
+   */
+  records?: RecordsOptions;
   sessionTtlSeconds?: number;
   rateLimit?: RateLimitOptions;
   /** Where the admin page is mounted. Default "/admin". */
@@ -116,6 +123,22 @@ export type MostoCmsOptions = {
   /** Environment, default `process.env` (tests pass their own). */
   env?: Env;
   now?: () => number;
+};
+
+export type RecordsOptions = {
+  /**
+   * The store of record collections. It MUST act with the calling person's own
+   * identity (e.g. their database session, so row-level security applies),
+   * never with a key that bypasses the store's permissions.
+   * A function is called on first use, at request time.
+   */
+  adapter: RecordAdapter | ((env: Env) => RecordAdapter);
+  /**
+   * Runs after every successful record write (create, update, delete), e.g.
+   * to expire the cache tags of the pages that show the collection. Use
+   * `revalidateTag`, not `updateTag`: this runs in a route handler.
+   */
+  revalidate?: (event: RecordWriteEvent) => void | Promise<void>;
 };
 
 export type AdminOptions = {
@@ -143,6 +166,15 @@ export function defineMostoCms(options: MostoCmsOptions) {
   function getSchema(): MostoCmsSchema {
     schema ??= loadSchema(options.schema);
     return schema;
+  }
+
+  let recordAdapter: RecordAdapter | null = null;
+  /** The record adapter, or null when the site has no record collections configured. */
+  function getRecordAdapter(): RecordAdapter | null {
+    const r = options.records?.adapter;
+    if (!r) return null;
+    recordAdapter ??= typeof r === 'function' ? r(env()) : r;
+    return recordAdapter;
   }
 
   let adapter: ContentAdapter | null = null;
@@ -252,6 +284,10 @@ export function defineMostoCms(options: MostoCmsOptions) {
     now,
     getSchema,
     getAdapter,
+    getRecordAdapter,
+    /** True when record collections are configured (`records` option). */
+    hasRecords: Boolean(options.records?.adapter),
+    recordRevalidate: options.records?.revalidate ?? null,
     getSecret,
     getEditors,
     allowedOrigins,

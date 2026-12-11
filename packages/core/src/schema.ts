@@ -1,5 +1,5 @@
 /**
- * The mosto-cms/1 schema: the "fence".
+ * The mosto-cms schema: the "fence".
  *
  * The single source of truth for WHAT can be changed on a site. Every channel
  * (the admin, a platform connector, a script) goes through the same schema:
@@ -7,13 +7,26 @@
  *
  * Stored as `mosto-cms.schema.json` at the root of the site repository (it can
  * be authored in TypeScript with `defineSchema()` and emitted as JSON).
+ *
+ * Version 1 knows file collections only (JSON files in the repository).
+ * Version 2 adds record collections (`storage: "records"`): entries that live
+ * in the host app's own store (a database table), reached through a
+ * `RecordAdapter`. The schema says WHAT is editable and how it looks; WHERE a
+ * record collection lives (tables, columns) is adapter configuration in the
+ * host app, never in the schema.
  */
 import { CmsError } from './errors.js';
 import { isIndexSegment } from './paths.js';
 
+/** The version of a schema with file collections only. */
 export const SCHEMA_VERSION = 1 as const;
+/** The version that adds record collections and the record field kinds. */
+export const SCHEMA_VERSION_2 = 2 as const;
+export const SCHEMA_VERSIONS = [SCHEMA_VERSION, SCHEMA_VERSION_2] as const;
+export type SchemaVersion = (typeof SCHEMA_VERSIONS)[number];
 
-export const FIELD_KINDS = [
+/** Kinds of file collections (schema v1). Every value is a string or a list of strings. */
+export const FILE_FIELD_KINDS = [
   'text',
   'multiline',
   'image',
@@ -23,10 +36,19 @@ export const FIELD_KINDS = [
   'imageList',
 ] as const;
 
-export type FieldKind = (typeof FIELD_KINDS)[number];
+/** Kinds added by schema v2, available in record collections only. */
+export const RECORD_FIELD_KINDS = ['number', 'boolean', 'select', 'date', 'relation'] as const;
 
-/** Kinds whose value is a list of strings; every other kind holds one string. */
+export const FIELD_KINDS = [...FILE_FIELD_KINDS, ...RECORD_FIELD_KINDS] as const;
+
+export type FieldKind = (typeof FIELD_KINDS)[number];
+export type FileFieldKind = (typeof FILE_FIELD_KINDS)[number];
+
+/** Kinds whose value is a list of strings. */
 export const LIST_KINDS: ReadonlySet<FieldKind> = new Set(['list', 'imageList']);
+
+/** Kinds that only record collections may use. */
+export const RECORD_ONLY_KINDS: ReadonlySet<FieldKind> = new Set(RECORD_FIELD_KINDS);
 
 /** A label: one string, or one string per locale (`{ "it": "Titolo", "en": "Title" }`). */
 export type Label = string | Record<string, string>;
@@ -39,13 +61,16 @@ export type FieldAiHints = {
   locked?: boolean;
 };
 
+/** One choice of a `select` field. `value` is what is stored, `label` what editors see. */
+export type SelectOption = { value: string; label: Label };
+
 export type FieldDef = {
   /** Dot-path inside an entry, e.g. "it.hero.title", "specs.length", "gallery". */
   path: string;
   kind: FieldKind;
   label: Label;
   description?: Label;
-  /** The value cannot be empty (an empty string or an empty list). */
+  /** The value cannot be empty (an empty string, an empty list, or null). */
   required?: boolean;
   /** Max characters for string kinds, max characters per item for list kinds. */
   maxLength?: number;
@@ -54,25 +79,96 @@ export type FieldDef = {
   /** MIME types accepted for uploads into this field (image/video/imageList). */
   accept?: string[];
   ai?: FieldAiHints;
+  /** `number`: smallest allowed value (inclusive). */
+  min?: number;
+  /** `number`: largest allowed value (inclusive). */
+  max?: number;
+  /** `number`: the value must be `min` (or 0) plus a whole multiple of `step`. */
+  step?: number;
+  /** `number`: whole numbers only. */
+  integer?: boolean;
+  /** `select`: the allowed values, in display order. */
+  options?: SelectOption[];
+  /** `date`: a date and time (RFC 3339) instead of a calendar date (`YYYY-MM-DD`). */
+  time?: boolean;
+  /** `relation`: key of the record collection the value points to (one entry id). */
+  target?: string;
+  /** Record collections: shown (lists, sort, filters) but never written by the CMS. */
+  readOnly?: boolean;
 };
 
 export type CollectionType = 'single' | 'list';
+export type CollectionStorage = 'file' | 'records';
 
-export type CollectionDef = {
+type CollectionBase = {
   /** Stable key used in field addresses (`<key>:<id>:<path>`). */
   key: string;
-  /** JSON file holding the entries, relative to the repository root. */
-  file: string;
-  /** Property of an entry used as its stable id. */
-  idField: string;
-  /** `single` for one-off pages (home, settings), `list` for boats, tours, products. */
-  type: CollectionType;
   label: Label;
   description?: Label;
   /** Path of the entry title shown in lists; `{locale}` is replaced by the requested locale. */
   titleField?: string;
   fields: FieldDef[];
 };
+
+/** A collection stored as a JSON file in the repository (schema v1, and the v2 default). */
+export type FileCollectionDef = CollectionBase & {
+  /** Absent or "file". */
+  storage?: 'file';
+  /** JSON file holding the entries, relative to the repository root. */
+  file: string;
+  /** Property of an entry used as its stable id. */
+  idField: string;
+  /** `single` for one-off pages (home, settings), `list` for boats, tours, products. */
+  type: CollectionType;
+};
+
+export const FILTER_OPS = ['eq', 'in', 'gte', 'lte', 'range'] as const;
+export type FilterOp = (typeof FILTER_OPS)[number];
+export type SortDir = 'asc' | 'desc';
+
+/** How editors browse a record collection. Every name is a declared field path. */
+export type RecordListConfig = {
+  /** Columns of the list view. Default: up to 4 scalar fields, in declaration order. */
+  columns?: string[];
+  /** Fields matched by the search box (text, multiline, url, select). None: no search box. */
+  search?: string[];
+  /** Filters offered to editors, and the only ones `queryEntries` accepts. */
+  filters?: Array<{ field: string; op: FilterOp; label?: Label }>;
+  /** Fields a list may be sorted by, and the default order. */
+  sort?: { fields: string[]; default?: { field: string; dir: SortDir } };
+  /** Entries per page, 1-200. Default 25. */
+  pageSize?: number;
+};
+
+/** A value a status field holds: a boolean flag or a select option. */
+export type StatusValue = string | boolean;
+
+/**
+ * The record's public state, mapped onto one of its fields, so every editor
+ * shows the same online/offline toggle (e.g. a boolean `published`).
+ */
+export type RecordStatusMapping = { field: string; published: StatusValue; draft: StatusValue };
+
+/**
+ * Coarse rules by the caller's roles (the host's role names). A missing list
+ * means no restriction. Writing or deleting also needs `read`. The host's own
+ * store (database row-level security) stays the real gate, row by row.
+ */
+export type CollectionRoles = { read?: string[]; write?: string[]; delete?: string[] };
+
+/** A collection whose entries live in the host app's store, reached through a RecordAdapter (schema v2). */
+export type RecordCollectionDef = CollectionBase & {
+  storage: 'records';
+  /** Always a list. */
+  type?: 'list';
+  /** Informational: the name of the id in the host's store. Ids are opaque strings to the CMS. */
+  idField?: string;
+  list?: RecordListConfig;
+  status?: RecordStatusMapping;
+  roles?: CollectionRoles;
+};
+
+export type CollectionDef = FileCollectionDef | RecordCollectionDef;
 
 export type MediaConfig = {
   /** Repository directory where uploads are committed, e.g. "public/uploads". */
@@ -92,7 +188,8 @@ export type MediaConfig = {
 
 export type MostoCmsSchema = {
   $schema?: string;
-  version: typeof SCHEMA_VERSION;
+  /** 1, or 2 when the schema uses record collections. */
+  version: SchemaVersion;
   site?: { name?: string; url?: string };
   /** Locales of the site, e.g. ["it", "en"]. A field whose first path segment is a locale belongs to it. */
   locales: string[];
@@ -122,6 +219,9 @@ export const DEFAULT_MEDIA: Required<MediaConfig> = {
   ],
 };
 
+export const DEFAULT_PAGE_SIZE = 25;
+export const MAX_PAGE_SIZE = 200;
+
 /** Identity helper for authoring a schema in TypeScript with autocompletion. */
 export function defineSchema<const T extends MostoCmsSchema>(schema: T): T {
   return schema;
@@ -136,6 +236,14 @@ export function labelText(label: Label | undefined, locale?: string): string {
   if (typeof label === 'string') return label;
   if (locale && label[locale]) return label[locale];
   return Object.values(label)[0] ?? '';
+}
+
+export function isRecordCollection(c: CollectionDef): c is RecordCollectionDef {
+  return c.storage === 'records';
+}
+
+export function isFileCollection(c: CollectionDef): c is FileCollectionDef {
+  return c.storage !== 'records';
 }
 
 export function getCollection(
@@ -177,10 +285,56 @@ export function resolveField(
   return undefined;
 }
 
+/** A record collection's list block with every default applied. */
+export type NormalizedListConfig = {
+  columns: string[];
+  search: string[];
+  filters: Array<{ field: string; op: FilterOp; label?: Label }>;
+  sort: { fields: string[]; default: { field: string; dir: SortDir } | null };
+  pageSize: number;
+};
+
+const SCALAR_COLUMN_KINDS: ReadonlySet<FieldKind> = new Set([
+  'text',
+  'url',
+  'image',
+  'number',
+  'boolean',
+  'select',
+  'date',
+  'relation',
+]);
+
+export function recordListConfig(c: RecordCollectionDef): NormalizedListConfig {
+  const l = c.list ?? {};
+  return {
+    columns: l.columns ?? c.fields.filter((f) => SCALAR_COLUMN_KINDS.has(f.kind)).slice(0, 4).map((f) => f.path),
+    search: l.search ?? [],
+    filters: l.filters ?? [],
+    sort: { fields: l.sort?.fields ?? [], default: l.sort?.default ?? null },
+    pageSize: l.pageSize ?? DEFAULT_PAGE_SIZE,
+  };
+}
+
 /* ------------------------------ validation ------------------------------ */
 
 const KEY_RE = /^[A-Za-z0-9_-]+$/;
 const SEGMENT_FORBIDDEN = new Set(['__proto__', 'prototype', 'constructor']);
+
+/** Kinds a search box can match. */
+export const SEARCHABLE_KINDS: ReadonlySet<FieldKind> = new Set(['text', 'multiline', 'url', 'select']);
+/** Kinds a list can be sorted by. */
+export const SORTABLE_KINDS: ReadonlySet<FieldKind> = new Set(['text', 'url', 'number', 'boolean', 'select', 'date', 'relation']);
+/** Filter operators allowed for each kind. */
+export const FILTER_OPS_BY_KIND: Readonly<Partial<Record<FieldKind, readonly FilterOp[]>>> = {
+  text: ['eq', 'in'],
+  url: ['eq'],
+  select: ['eq', 'in'],
+  relation: ['eq', 'in'],
+  boolean: ['eq'],
+  number: ['eq', 'in', 'gte', 'lte', 'range'],
+  date: ['eq', 'gte', 'lte', 'range'],
+};
 
 export function isSafeRelativePath(p: string): boolean {
   if (typeof p !== 'string' || p.length === 0 || p.length > 512) return false;
@@ -210,9 +364,13 @@ function isFieldPath(p: unknown): p is string {
   );
 }
 
+function isStringList(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((x) => typeof x === 'string' && x.length > 0);
+}
+
 /**
- * Validate an unknown value as a mosto-cms/1 schema. Throws `invalid_schema`
- * listing every issue found; returns a deep copy on success.
+ * Validate an unknown value as a mosto-cms schema (version 1 or 2). Throws
+ * `invalid_schema` listing every issue found; returns a deep copy on success.
  */
 export function validateSchema(input: unknown): MostoCmsSchema {
   const issues: string[] = [];
@@ -223,9 +381,10 @@ export function validateSchema(input: unknown): MostoCmsSchema {
       issues: ['(root): not an object'],
     });
   }
-  if (input.version !== SCHEMA_VERSION) {
-    at('version', `must be ${SCHEMA_VERSION}`);
+  if (!(SCHEMA_VERSIONS as readonly unknown[]).includes(input.version)) {
+    at('version', `must be ${SCHEMA_VERSIONS.join(' or ')}`);
   }
+  const v2 = input.version === SCHEMA_VERSION_2;
 
   const locales = input.locales;
   if (
@@ -277,6 +436,10 @@ export function validateSchema(input: unknown): MostoCmsSchema {
     at('collections', 'must be an array');
   } else {
     const keys = new Set<string>();
+    const recordKeys = new Set<string>();
+    for (const c of cols) {
+      if (isPlainObject(c) && c.storage === 'records' && typeof c.key === 'string') recordKeys.add(c.key);
+    }
     cols.forEach((c, ci) => {
       const w = `collections[${ci}]`;
       if (!isPlainObject(c)) return at(w, 'must be an object');
@@ -285,18 +448,39 @@ export function validateSchema(input: unknown): MostoCmsSchema {
       } else if (keys.has(c.key)) {
         at(`${w}.key`, `duplicate key "${c.key}"`);
       } else keys.add(c.key);
-      if (
-        typeof c.file !== 'string' ||
-        !isSafeRelativePath(c.file) ||
-        !c.file.endsWith('.json')
-      ) {
-        at(`${w}.file`, 'must be a safe relative path to a .json file');
+
+      const records = c.storage === 'records';
+      if (c.storage !== undefined && c.storage !== 'file' && !records) {
+        at(`${w}.storage`, 'must be "file" or "records"');
       }
-      if (typeof c.idField !== 'string' || !isFieldPath(c.idField)) {
-        at(`${w}.idField`, 'must be a property name');
-      }
-      if (c.type !== 'single' && c.type !== 'list') {
-        at(`${w}.type`, 'must be "single" or "list"');
+      if (records && !v2) at(`${w}.storage`, 'record collections need "version": 2');
+
+      if (records) {
+        if (c.file !== undefined) {
+          at(`${w}.file`, 'record collections have no file (where they live is set in the host app)');
+        }
+        if (c.idField !== undefined && !isFieldPath(c.idField)) {
+          at(`${w}.idField`, 'must be a property name');
+        }
+        if (c.type !== undefined && c.type !== 'list') {
+          at(`${w}.type`, 'must be "list" (or absent) for record collections');
+        }
+      } else {
+        if (
+          typeof c.file !== 'string' ||
+          !isSafeRelativePath(c.file) ||
+          !c.file.endsWith('.json')
+        ) {
+          at(`${w}.file`, 'must be a safe relative path to a .json file');
+        }
+        if (typeof c.idField !== 'string' || !isFieldPath(c.idField)) {
+          at(`${w}.idField`, 'must be a property name');
+        }
+        if (c.type !== 'single' && c.type !== 'list') {
+          at(`${w}.type`, 'must be "single" or "list"');
+        }
+        // Record-only blocks on a file collection are ignored, as v1 always
+        // ignored unknown properties: every v1 schema stays valid.
       }
       if (!isLabel(c.label)) at(`${w}.label`, 'must be a string or a locale map');
       if (c.description !== undefined && !isLabel(c.description)) {
@@ -306,49 +490,16 @@ export function validateSchema(input: unknown): MostoCmsSchema {
         at(`${w}.titleField`, 'must be a string');
       }
       if (!Array.isArray(c.fields)) return at(`${w}.fields`, 'must be an array');
-      const paths = new Set<string>();
+      const fields = new Map<string, Record<string, unknown>>();
       c.fields.forEach((f, fi) => {
         const fw = `${w}.fields[${fi}]`;
         if (!isPlainObject(f)) return at(fw, 'must be an object');
         if (!isFieldPath(f.path)) at(`${fw}.path`, 'must be a dot-path');
-        else if (paths.has(f.path)) at(`${fw}.path`, `duplicate path "${f.path}"`);
-        else paths.add(f.path);
-        if (!FIELD_KINDS.includes(f.kind as FieldKind)) {
-          at(`${fw}.kind`, `must be one of ${FIELD_KINDS.join(', ')}`);
-        }
-        if (!isLabel(f.label)) at(`${fw}.label`, 'must be a string or a locale map');
-        if (f.description !== undefined && !isLabel(f.description)) {
-          at(`${fw}.description`, 'must be a string or a locale map');
-        }
-        if (f.required !== undefined && typeof f.required !== 'boolean') {
-          at(`${fw}.required`, 'must be a boolean');
-        }
-        for (const k of ['maxLength', 'maxItems'] as const) {
-          if (
-            f[k] !== undefined &&
-            !(Number.isInteger(f[k]) && (f[k] as number) > 0)
-          ) {
-            at(`${fw}.${k}`, 'must be a positive integer');
-          }
-        }
-        if (
-          f.accept !== undefined &&
-          !(Array.isArray(f.accept) && f.accept.every((x) => typeof x === 'string'))
-        ) {
-          at(`${fw}.accept`, 'must be an array of MIME types');
-        }
-        if (f.ai !== undefined) {
-          if (!isPlainObject(f.ai)) at(`${fw}.ai`, 'must be an object');
-          else {
-            if (f.ai.instructions !== undefined && typeof f.ai.instructions !== 'string') {
-              at(`${fw}.ai.instructions`, 'must be a string');
-            }
-            if (f.ai.locked !== undefined && typeof f.ai.locked !== 'boolean') {
-              at(`${fw}.ai.locked`, 'must be a boolean');
-            }
-          }
-        }
+        else if (fields.has(f.path)) at(`${fw}.path`, `duplicate path "${f.path}"`);
+        else fields.set(f.path, f);
+        validateField(f, fw, records, recordKeys, at);
       });
+      if (records) validateRecordBlocks(c, w, fields, at);
     });
   }
 
@@ -360,4 +511,215 @@ export function validateSchema(input: unknown): MostoCmsSchema {
     );
   }
   return structuredClone(input) as MostoCmsSchema;
+}
+
+type At = (where: string, msg: string) => void;
+
+function validateField(
+  f: Record<string, unknown>,
+  fw: string,
+  records: boolean,
+  recordKeys: ReadonlySet<string>,
+  at: At,
+): void {
+  const kind = f.kind as FieldKind;
+  if (records) {
+    if (!FIELD_KINDS.includes(kind)) at(`${fw}.kind`, `must be one of ${FIELD_KINDS.join(', ')}`);
+  } else if (RECORD_ONLY_KINDS.has(kind)) {
+    at(`${fw}.kind`, `"${kind}" is only available in record collections`);
+  } else if (!FILE_FIELD_KINDS.includes(kind as FileFieldKind)) {
+    at(`${fw}.kind`, `must be one of ${FILE_FIELD_KINDS.join(', ')}`);
+  }
+  if (!isLabel(f.label)) at(`${fw}.label`, 'must be a string or a locale map');
+  if (f.description !== undefined && !isLabel(f.description)) {
+    at(`${fw}.description`, 'must be a string or a locale map');
+  }
+  if (f.required !== undefined && typeof f.required !== 'boolean') {
+    at(`${fw}.required`, 'must be a boolean');
+  }
+  for (const k of ['maxLength', 'maxItems'] as const) {
+    if (f[k] !== undefined && !(Number.isInteger(f[k]) && (f[k] as number) > 0)) {
+      at(`${fw}.${k}`, 'must be a positive integer');
+    }
+  }
+  if (
+    f.accept !== undefined &&
+    !(Array.isArray(f.accept) && f.accept.every((x) => typeof x === 'string'))
+  ) {
+    at(`${fw}.accept`, 'must be an array of MIME types');
+  }
+  if (f.ai !== undefined) {
+    if (!isPlainObject(f.ai)) at(`${fw}.ai`, 'must be an object');
+    else {
+      if (f.ai.instructions !== undefined && typeof f.ai.instructions !== 'string') {
+        at(`${fw}.ai.instructions`, 'must be a string');
+      }
+      if (f.ai.locked !== undefined && typeof f.ai.locked !== 'boolean') {
+        at(`${fw}.ai.locked`, 'must be a boolean');
+      }
+    }
+  }
+
+  // Kind-specific properties exist in record collections only. On a file
+  // collection they are ignored, as v1 ignored every unknown property.
+  if (!records) return;
+  const only = (prop: string, kinds: FieldKind[]) => {
+    if (f[prop] !== undefined && !kinds.includes(kind)) {
+      at(`${fw}.${prop}`, `only ${kinds.join('/')} fields have it`);
+      return false;
+    }
+    return f[prop] !== undefined;
+  };
+  for (const k of ['min', 'max', 'step'] as const) {
+    if (only(k, ['number']) && !(typeof f[k] === 'number' && Number.isFinite(f[k]))) {
+      at(`${fw}.${k}`, 'must be a finite number');
+    }
+  }
+  if (typeof f.min === 'number' && typeof f.max === 'number' && f.min > f.max) {
+    at(`${fw}.max`, 'must not be less than min');
+  }
+  if (typeof f.step === 'number' && !(f.step > 0)) at(`${fw}.step`, 'must be greater than 0');
+  if (only('integer', ['number']) && typeof f.integer !== 'boolean') {
+    at(`${fw}.integer`, 'must be a boolean');
+  }
+  if (only('time', ['date']) && typeof f.time !== 'boolean') at(`${fw}.time`, 'must be a boolean');
+  if (only('options', ['select']) || kind === 'select') {
+    const opts = f.options;
+    if (!Array.isArray(opts) || opts.length === 0) {
+      at(`${fw}.options`, 'a select field needs a non-empty list of options');
+    } else {
+      const seen = new Set<string>();
+      opts.forEach((o, oi) => {
+        if (!isPlainObject(o) || typeof o.value !== 'string' || o.value.length === 0 || !isLabel(o.label)) {
+          return at(`${fw}.options[${oi}]`, 'must be { value: non-empty string, label }');
+        }
+        if (seen.has(o.value)) at(`${fw}.options[${oi}]`, `duplicate value "${o.value}"`);
+        seen.add(o.value);
+      });
+    }
+  }
+  if (only('target', ['relation']) || kind === 'relation') {
+    if (typeof f.target !== 'string' || !recordKeys.has(f.target)) {
+      at(`${fw}.target`, 'a relation field needs the key of a record collection of this schema');
+    }
+  }
+  if (f.readOnly !== undefined && typeof f.readOnly !== 'boolean') {
+    at(`${fw}.readOnly`, 'must be a boolean');
+  }
+}
+
+function validateRecordBlocks(
+  c: Record<string, unknown>,
+  w: string,
+  fields: ReadonlyMap<string, Record<string, unknown>>,
+  at: At,
+): void {
+  const kindOf = (p: unknown) => (typeof p === 'string' ? (fields.get(p)?.kind as FieldKind | undefined) : undefined);
+  const declared = (p: unknown, where: string): boolean => {
+    if (typeof p !== 'string' || !fields.has(p)) {
+      at(where, `"${String(p)}" is not a declared field`);
+      return false;
+    }
+    return true;
+  };
+
+  if (c.list !== undefined) {
+    const l = c.list;
+    if (!isPlainObject(l)) at(`${w}.list`, 'must be an object');
+    else {
+      if (l.columns !== undefined) {
+        if (!isStringList(l.columns)) at(`${w}.list.columns`, 'must be a list of field paths');
+        else l.columns.forEach((p, i) => declared(p, `${w}.list.columns[${i}]`));
+      }
+      if (l.search !== undefined) {
+        if (!isStringList(l.search)) at(`${w}.list.search`, 'must be a list of field paths');
+        else
+          l.search.forEach((p, i) => {
+            if (declared(p, `${w}.list.search[${i}]`) && !SEARCHABLE_KINDS.has(kindOf(p) as FieldKind)) {
+              at(`${w}.list.search[${i}]`, `a ${kindOf(p)} field cannot be searched`);
+            }
+          });
+      }
+      if (l.filters !== undefined) {
+        if (!Array.isArray(l.filters)) at(`${w}.list.filters`, 'must be an array');
+        else {
+          const seen = new Set<string>();
+          l.filters.forEach((flt, i) => {
+            const fw = `${w}.list.filters[${i}]`;
+            if (!isPlainObject(flt)) return at(fw, 'must be { field, op }');
+            if (!FILTER_OPS.includes(flt.op as FilterOp)) {
+              return at(`${fw}.op`, `must be one of ${FILTER_OPS.join(', ')}`);
+            }
+            if (!declared(flt.field, `${fw}.field`)) return;
+            const allowed = FILTER_OPS_BY_KIND[kindOf(flt.field) as FieldKind] ?? [];
+            if (!allowed.includes(flt.op as FilterOp)) {
+              at(`${fw}.op`, `"${String(flt.op)}" does not apply to a ${kindOf(flt.field)} field`);
+            }
+            const k = `${String(flt.field)}:${String(flt.op)}`;
+            if (seen.has(k)) at(fw, `duplicate filter ${k}`);
+            seen.add(k);
+            if (flt.label !== undefined && !isLabel(flt.label)) at(`${fw}.label`, 'must be a string or a locale map');
+          });
+        }
+      }
+      if (l.sort !== undefined) {
+        const s = l.sort;
+        if (!isPlainObject(s) || !isStringList(s.fields)) at(`${w}.list.sort`, 'must be { fields: [...], default? }');
+        else {
+          s.fields.forEach((p, i) => {
+            if (declared(p, `${w}.list.sort.fields[${i}]`) && !SORTABLE_KINDS.has(kindOf(p) as FieldKind)) {
+              at(`${w}.list.sort.fields[${i}]`, `a ${kindOf(p)} field cannot be sorted`);
+            }
+          });
+          if (s.default !== undefined) {
+            const d = s.default;
+            if (!isPlainObject(d) || typeof d.field !== 'string' || !s.fields.includes(d.field) || (d.dir !== 'asc' && d.dir !== 'desc')) {
+              at(`${w}.list.sort.default`, 'must be { field: one of sort.fields, dir: "asc" | "desc" }');
+            }
+          }
+        }
+      }
+      if (
+        l.pageSize !== undefined &&
+        !(Number.isInteger(l.pageSize) && (l.pageSize as number) >= 1 && (l.pageSize as number) <= MAX_PAGE_SIZE)
+      ) {
+        at(`${w}.list.pageSize`, `must be an integer from 1 to ${MAX_PAGE_SIZE}`);
+      }
+    }
+  }
+
+  if (c.status !== undefined) {
+    const s = c.status;
+    if (!isPlainObject(s)) at(`${w}.status`, 'must be { field, published, draft }');
+    else if (declared(s.field, `${w}.status.field`)) {
+      const f = fields.get(s.field as string) as Record<string, unknown>;
+      const ok = (v: unknown): boolean => {
+        if (f.kind === 'boolean') return typeof v === 'boolean';
+        if (f.kind === 'select') return Array.isArray(f.options) && f.options.some((o) => isPlainObject(o) && o.value === v);
+        return false;
+      };
+      if (f.kind !== 'boolean' && f.kind !== 'select') {
+        at(`${w}.status.field`, 'must be a boolean or select field');
+      } else {
+        if (!ok(s.published)) at(`${w}.status.published`, `must be a value of the ${String(f.kind)} field`);
+        if (!ok(s.draft)) at(`${w}.status.draft`, `must be a value of the ${String(f.kind)} field`);
+        if (s.published === s.draft) at(`${w}.status`, 'published and draft must differ');
+      }
+    }
+  }
+
+  if (c.roles !== undefined) {
+    const r = c.roles;
+    if (!isPlainObject(r)) at(`${w}.roles`, 'must be { read?, write?, delete? }');
+    else {
+      for (const k of Object.keys(r)) {
+        if (k !== 'read' && k !== 'write' && k !== 'delete') at(`${w}.roles.${k}`, 'unknown (read, write, delete)');
+        else if (!isStringList(r[k])) at(`${w}.roles.${k}`, 'must be a list of role names');
+      }
+    }
+  }
+
+  if (c.titleField !== undefined && typeof c.titleField === 'string' && !c.titleField.includes('{locale}')) {
+    declared(c.titleField, `${w}.titleField`);
+  }
 }

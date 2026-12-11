@@ -12,6 +12,7 @@ import {
   resolveField,
   toLegacySchema,
   validateSchema,
+  type FileCollectionDef,
   type LegacySchema,
 } from '../src/index.js';
 import { legacySchema } from './fixtures/site.js';
@@ -35,7 +36,7 @@ describe('schema v1', () => {
     let err: CmsError | undefined;
     try {
       validateSchema({
-        version: 2,
+        version: 3,
         locales: [],
         defaultLocale: 'fr',
         collections: [
@@ -115,7 +116,7 @@ describe.skipIf(!capriPath || !existsSync(capriPath))('real site schema (local o
     expect(validateJson(v1)).toBe(true);
     expect(v1.collections.map((c) => c.key)).toEqual(legacy.collections.map((c) => c.key));
     legacy.collections.forEach((lc, i) => {
-      const c = v1.collections[i]!;
+      const c = v1.collections[i] as FileCollectionDef;
       expect([c.file, c.idField, c.label]).toEqual([lc.file, lc.idField, lc.label]);
       expect(c.fields).toEqual(lc.fields);
     });

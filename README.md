@@ -29,7 +29,7 @@ from the page. Visual-editing CMSs are usually hosted services. Mosto CMS aims a
 
 | Package | What it does | Status |
 |---|---|---|
-| [`@mosto-cms/core`](packages/core) | Schema format and validation, field addressing, the fence, the protocol operations, standard errors. No dependencies. | in progress |
+| [`@mosto-cms/core`](packages/core) | Schema format and validation, field addressing, the fence, the protocol operations, standard errors; record collections (`RecordAdapter`, memory adapter, adapter contract suite in `@mosto-cms/core/testing`). No dependencies. | in progress |
 | [`@mosto-cms/adapter-github`](packages/adapter-github) | Reads and writes content through the GitHub API: atomic multi-file commits, conflict detection, token or GitHub App auth. | in progress |
 | [`@mosto-cms/adapter-fs`](packages/adapter-fs) | Local files, for development. | in progress |
 | [`@mosto-cms/next`](packages/next) | Next.js: `/api/mosto-cms` endpoint, live content reader with on-demand revalidation, media proxy, the `/admin` page and the overlay component. | in progress |
@@ -42,7 +42,8 @@ from the page. Visual-editing CMSs are usually hosted services. Mosto CMS aims a
 
 The heart of the project is the open content protocol. Read the spec in
 [`docs/protocol.md`](docs/protocol.md), the credential design in [`docs/auth.md`](docs/auth.md),
-and try it with the draft [getting-started guide](docs/getting-started.md) or the
+record collections (entries that live in your own database, protocol `mosto-cms/2`) in
+[`docs/records.md`](docs/records.md), and try it with the draft [getting-started guide](docs/getting-started.md) or the
 [`examples/starter`](examples/starter) app.
 
 ## Development

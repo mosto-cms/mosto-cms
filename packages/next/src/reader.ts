@@ -22,9 +22,10 @@ import {
   entryId,
   getCollection,
   loadSchema,
+  isRecordCollection,
   parseCollectionFile,
-  type CollectionDef,
   type Entry,
+  type FileCollectionDef,
   type MostoCmsSchema,
 } from '@mosto-cms/core';
 
@@ -74,13 +75,15 @@ export function createContentReader(options: ContentReaderOptions = {}): Content
     return b === undefined ? null : (b as T);
   }
 
-  function collectionDef(key: string): CollectionDef {
+  function collectionDef(key: string): FileCollectionDef {
     const c = getCollection(getSchema(), key);
     if (!c) throw new Error(`unknown collection "${key}"`);
+    // Record collections live in the host's own store: the site reads them there.
+    if (isRecordCollection(c)) throw new Error(`"${key}" is a record collection: read it from its own store`);
     return c;
   }
 
-  function entriesOf(c: CollectionDef, data: unknown): Entry[] {
+  function entriesOf(c: FileCollectionDef, data: unknown): Entry[] {
     if (data == null) return [];
     try {
       return parseCollectionFile(c, JSON.stringify(data)).entries;

@@ -10,3 +10,5 @@ export * from './text-leaf.js';
 export * from './cms.js';
 export * from './protocol.js';
 export * from './memory.js';
+export * from './records.js';
+export * from './record-memory.js';
