@@ -284,7 +284,8 @@ runRecordAdapterContract(
 other runner; `recordContractFixture()` gives the fixture (schema, rows, principals) and
 `contractCanWrite(row, ctx)` the access rule as code. The core's own
 `createMemoryRecordAdapter({ rows, canRead, canWrite })` passes the suite: use it in tests and
-demos, and as a reference.
+demos, and as a reference. For Supabase (or any PostgREST API) use `@mosto-cms/adapter-supabase`
+(section 6) instead of writing one.
 
 ---
 
@@ -320,3 +321,85 @@ Record collections will store uploads in the host's storage (for example a bucke
 upload with the caller's own client, `remove(path, ctx)`, `publicUrl(path)`). The interface is
 exported from `@mosto-cms/core`; no implementation ships yet. Until then an `image` field of a
 record collection holds a URL or a path like any other.
+
+---
+
+## 6. The Supabase adapter (`@mosto-cms/adapter-supabase`)
+
+A ready-made `RecordAdapter` for Supabase: record collections on the host's **own tables**
+(no CMS tables, no migration), with the host's row-level security (RLS) as the gate. Full
+reference: [`packages/adapter-supabase/README.md`](../packages/adapter-supabase/README.md).
+
+### 6.1 What the host provides
+
+```ts
+// lib/cms-records.ts in the shop's app (section 1): table and column names live here only.
+import { createSupabaseRecordAdapter } from '@mosto-cms/adapter-supabase';
+import schema from '../mosto-cms.schema.json';
+import { userSupabase, shopOf } from './supabase';     // the shop's own helpers
+
+export const shopRecordAdapter = createSupabaseRecordAdapter({
+  schema,                                               // every mapping is checked against it at start-up
+  client: () => userSupabase(),                         // the SIGNED-IN person's client, on every call
+  collections: {
+    products: {
+      table: 'products',
+      revision: 'updated_at',                           // NOT NULL, moved by a trigger on every update
+      scope: async (ctx) => ({ shop_id: await shopOf(ctx.principal.id) }),  // always filtered and inserted
+      columns: { 'en.name': 'name_en', 'it.name': 'name_it', launchedOn: 'launched_on', supplier: 'supplier_id', updatedAt: 'updated_at' },
+      search: ['name_en', 'name_it', 'description'],
+      defaults: { state: 'draft' },
+    },
+    suppliers: { table: 'suppliers', scope: async (ctx) => ({ shop_id: await shopOf(ctx.principal.id) }) },
+  },
+});
+```
+
+1. **The schema** (what is editable, section 1.1) and **the mapping** (where it lives): one
+   entry per record collection, with `table`, `id` (default `id`), `revision` (default
+   `updated_at`), `scope`, `columns` (field path → column, identity by default), `search`,
+   `relations`, `defaults`, `status`, `select`, `count`, `rights`. Names must be plain column
+   names. A record collection with no mapping, an unknown field, a field with no column, or a
+   `status` that disagrees with the schema fails when the adapter is created.
+2. **The user's own client.** `client(ctx)` runs on every call and returns the Supabase client
+   of the person making the request (anon or publishable key plus their session). Never a
+   service-role client: the adapter refuses one built with a `service_role` JWT or an
+   `sb_secret_` key, before any query.
+3. **RLS policies** on the tables: they decide, row by row, who reads, inserts, updates and
+   deletes. The schema's `roles` only hide what a role never does.
+4. **A revision column** that changes on every update (`updated_at` with a trigger).
+
+### 6.2 The zero-row rule
+
+With RLS, an `UPDATE` or `DELETE` that the person may not do returns **no error and no rows**.
+The adapter writes with `WHERE id = $id AND <scope> [AND revision = $baseRevision]`, asks for
+the written rows, and when there are none reads the row back with the same client and scope:
+
+| Read back | Answer |
+|---|---|
+| no row (no such id, a malformed id, outside the scope, or hidden by RLS) | `not_found` |
+| the row, at another revision than `baseRevision` | `conflict` |
+| the row, at `baseRevision` (or no `baseRevision` sent) | `forbidden` |
+
+An RLS refusal that Postgres reports as an error (an `INSERT`, or an update whose new row fails
+`WITH CHECK`) is `forbidden` as well. A write is reported as saved only when a row came back.
+
+### 6.3 Search, filters and pages
+
+- Search: ILIKE "contains" over the mapping's `search` columns (text columns), `%`, `_` and
+  `\` escaped. Filters: `eq` (`null` = `is null`), `in`, `gte`, `lte`, `range`, on mapped
+  columns only. User values are quoted or passed verbatim, never spliced into the filter syntax.
+- Pages: a keyset cursor (the sort values and id of the last row, Postgres' default null
+  order), stable while rows are added or removed; refused under another sort; an offset
+  cursor only when sort values are too long for a cursor. `total`, when asked, uses
+  `count: 'exact'` by default (fine for thousands of rows; set `count: 'estimated'` or `false`
+  on large tables).
+
+### 6.4 Testing your setup
+
+`@mosto-cms/adapter-supabase/testing` has an in-memory fake of a Supabase client (it parses
+the PostgREST query grammar and mimics RLS) and `fakeContractSetup()` for
+`runRecordAdapterContract`. The fake is not PostgREST: before going live, run the package's
+`test/integration.test.ts` against a test project prepared with `test/integration.sql` (two
+test users, no service key).
+
