@@ -35,7 +35,7 @@ from the page. Visual-editing CMSs are usually hosted services. Mosto CMS aims a
 | [`@mosto-cms/next`](packages/next) | Next.js: `/api/mosto-cms` endpoint, live content reader with on-demand revalidation, media proxy, the `/admin` page and the overlay component. | in progress |
 | [`@mosto-cms/overlay`](packages/overlay) | Click-to-edit overlay on the live site, the versioned, origin-checked editor `postMessage` protocol, and `mostoField()` for annotations. No dependencies. | in progress |
 | [`@mosto-cms/admin`](packages/admin) | The `/admin` UI: visual mode, forms, history and undo, uploads with in-browser compression, languages side by side; English and Italian; works on phones. | in progress |
-| [`@mosto-cms/auth`](packages/auth) | Editor sign-in with email and password (no GitHub account), scoped and revocable connector keys. No database. | in progress |
+| [`@mosto-cms/auth`](packages/auth) | Editor sign-in with email and password (no GitHub account), or the site's own login (`resolvePrincipal`); scoped and revocable connector keys. No database. | in progress |
 | `mosto-cms` (CLI) | `npx mosto-cms init` for an existing site. | planned |
 
 ## The protocol

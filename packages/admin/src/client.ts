@@ -30,7 +30,8 @@ export class AdminError extends Error {
   }
 }
 
-export type Editor = { email: string; name: string };
+/** `via: 'host'`: signed in through the site's own login (no CMS sign-out). */
+export type Editor = { email: string; name: string; via?: 'host' | 'editor' };
 
 export type ProtocolClient = {
   call<T = unknown>(op: string, input?: Record<string, unknown>): Promise<T>;
