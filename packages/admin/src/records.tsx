@@ -33,6 +33,7 @@ import {
   optionLabel,
   sortParam,
   thumbOf,
+  toInput,
   toggledStatus,
   type FilterInput,
   type FormInput,
@@ -42,6 +43,7 @@ import {
   type SortState,
 } from './records-model.js';
 import { BulkBar, BulkReportNotice, confirmText, retryableIds, runBulkAction, type BulkAction, type BulkReport } from './records-bulk.js';
+import { RecordHistory } from './record-history.js';
 import { errorText, Notice, Spinner, useStableId } from './ui.js';
 
 /* ------------------------------- context ------------------------------- */
@@ -785,6 +787,7 @@ function RecordForm({ info, id, can, onBack, onChanged, onCreated }: { info: Rec
   const [issues, setIssues] = useState<Record<string, ValueIssue>>({});
   const [formError, setFormError] = useState<FormError | null>(null);
   const [busy, setBusy] = useState<'save' | 'delete' | null>(null);
+  const [historyNonce, setHistoryNonce] = useState(0);
   const formRef = useRef<HTMLFormElement>(null);
 
   const load = useCallback(async () => {
@@ -972,7 +975,18 @@ function RecordForm({ info, id, can, onBack, onChanged, onCreated }: { info: Rec
           ) : null}
           {fields.map((f) =>
             f.kind === 'gallery' ? (
-              <GalleryField key={f.path} info={info} field={f} recordId={isNew ? null : (entry?.id ?? null)} initial={entry?.values[f.path]} canUpdate={canUpdate && !isNew} onChanged={onChanged} />
+              <GalleryField
+                key={f.path}
+                info={info}
+                field={f}
+                recordId={isNew ? null : (entry?.id ?? null)}
+                initial={entry?.values[f.path]}
+                canUpdate={canUpdate && !isNew}
+                onChanged={() => {
+                  onChanged();
+                  setHistoryNonce((n) => n + 1);
+                }}
+              />
             ) : (
               <RecordField key={f.path} field={f} value={inputs[f.path] ?? null} issue={issues[f.path]} disabled={!canUpdate || Boolean(f.readOnly)} onChange={(v) => set(f.path, v)} />
             ),
@@ -1027,6 +1041,24 @@ function RecordForm({ info, id, can, onBack, onChanged, onCreated }: { info: Rec
           </div>
         </form>
       )}
+      {!isNew && entry && info.capabilities.history ? (
+        <RecordHistory
+          info={info}
+          id={entry.id}
+          revision={entry.revision}
+          nonce={historyNonce}
+          canUpdate={canUpdate}
+          inputs={inputs}
+          onUse={(f, value) => {
+            set(f.path, toInput(f, value ?? undefined));
+            store.toast(t('rh.used', { field: labelFor(f.label, lang, locales) || f.path }));
+            // Move to the field, so the person sees what changed (the field stays mounted: focus now).
+            const el = [...(formRef.current?.querySelectorAll<HTMLElement>('[data-field]') ?? [])].find((x) => x.getAttribute('data-field') === f.path);
+            el?.focus({ preventScroll: true });
+            el?.scrollIntoView?.({ block: 'center' });
+          }}
+        />
+      ) : null}
     </div>
   );
 }

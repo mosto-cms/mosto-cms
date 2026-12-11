@@ -141,6 +141,30 @@ A new item shows "Create the item first, then add its photos."
   has two columns and every button is a 40 px touch target. Actions are announced to screen
   readers (`role="status"`).
 
+### The history (`History` / `Cronologia`)
+
+Under the form of a saved item, when the store keeps a history (`capabilities.history`):
+
+- **Newest first**, 50 at a time with **Load more**. Each entry says **what** ("Changed",
+  "Created", "Deleted", "Photo added", "Photos reordered", "Photo description changed", "Photo
+  removed"), **who** (the e-mail or name at the time) and **when** ("2 h ago", the exact date and
+  time on hover). An AI change carries a badge **"AI on behalf of anna@example.com"**.
+- The changed fields in a small **Field / Before / After** table, with the same formatting as
+  the list (relation titles, option labels, dates). A field kept out of the history (`redact`)
+  shows "not recorded"; a cut value shows "… (shortened)".
+- An entry of a bulk change says **"Changed together with N other records"**.
+- **Use this value** (per field, on "Changed" entries) copies the value **before** that change
+  into the form as an **unsaved** change, focuses the field and says "Price: the earlier value is
+  in the form. Check it, then Save." Nothing is written until the person presses **Save** (a
+  new history entry then records it). It is offered only to people who may edit the row, never
+  for read-only, redacted or shortened values, and shows "In the form" when the form already
+  holds that value.
+- A **read-only** row (rights say no) still shows its history, without the buttons.
+- Empty: "No changes recorded yet."; an error shows **Retry**. The history reloads after every
+  Save and every photo action.
+- On a 390 px phone the table stacks (Before / After as labels), the button is a 40 px touch
+  target, nothing scrolls sideways. Every text is in English and Italian.
+
 **Delete** (when `capabilities.delete` and the row allows it) asks first in a dialog
 ("Delete “Blue lamp”? It is removed for good."), then sends `deleteEntry` with the revision.
 The core refuses deletes from AI callers; the admin is used by people.

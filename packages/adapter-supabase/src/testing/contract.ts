@@ -6,10 +6,10 @@
  * contract against a real Supabase project (see test/integration.test.ts).
  */
 import type { Ctx, Principal, RecordRights } from '@mosto-cms/core';
-import type { MediaContractFixture, MediaContractSubject, RecordContractFixture, RecordContractSubject } from '@mosto-cms/core/testing';
+import type { HistoryContractFixture, HistoryContractSubject, MediaContractFixture, MediaContractSubject, RecordContractFixture, RecordContractSubject } from '@mosto-cms/core/testing';
 import { createSupabaseRecordAdapter, type SupabaseRecordAdapterOptions } from '../adapter.js';
 import type { RightsRow, SupabaseCollectionMapping } from '../mapping.js';
-import { createFakeSupabase, type FakeAuth, type FakeFunction, type FakePolicy, type FakeRow, type FakeSupabase } from './fake-supabase.js';
+import { createFakeSupabase, type FakeAuth, type FakeFunction, type FakePolicy, type FakeRow, type FakeSupabase, type FakeTableDef } from './fake-supabase.js';
 
 /** The scope every contract row lives in (a second scope holds a row nobody should see). */
 export const CONTRACT_SCOPE = 'shop-1';
@@ -139,7 +139,7 @@ export function contractGalleryMapping(): NonNullable<SupabaseCollectionMapping[
  * the parent row): everyone authenticated reads photo rows, only a writer of
  * the item sees, adds and deletes its files.
  */
-export function mediaContractDatabase(fixture: MediaContractFixture): FakeSupabase {
+export function mediaContractDatabase(fixture: MediaContractFixture, extraTables: Record<string, FakeTableDef> = {}): FakeSupabase {
   const base = contractDatabase(fixture);
   const items = base.rows('items');
   const parentOf = (db: { rows(t: string): FakeRow[] }, id: unknown) => db.rows('items').find((r) => r.id === id);
@@ -198,6 +198,7 @@ export function mediaContractDatabase(fixture: MediaContractFixture): FakeSupaba
         rls: { select: (_row, auth) => auth.role === 'authenticated', insert: writer, update: writer, delete: writer },
         rows: photoRows,
       },
+      ...extraTables,
     },
     buckets: {
       'item-photos': {
@@ -225,5 +226,81 @@ export function fakeMediaContractSetup(extra: Partial<Omit<SupabaseRecordAdapter
       ...extra,
     });
     return { adapter, db, objects: () => db.objects('item-photos') };
+  };
+}
+
+/* --------------------------------- history --------------------------------- */
+
+/** Name of the fake history table of the contract (generic, as in docs/sql/record-history.sql). */
+export const CONTRACT_HISTORY_TABLE = 'mosto_cms_record_history';
+
+/**
+ * The history table as the example SQL defines it, with its policies in the
+ * fake: a user may insert a row only for a record they may write (here: the
+ * fixture's write rule on the item, or on a gone item the actor is themselves),
+ * everyone signed in reads the rows of their scope; no update, no delete.
+ */
+export function historyTable(): FakeTableDef {
+  const itemWriter: FakePolicy = (row, auth, db) => {
+    if (row.actor_id !== auth.sub) return false; // a row always names its real author
+    const item = db.rows('items').find((r) => r.id === row.record_id);
+    return item ? mayWrite(item, auth, db) : row.op === 'delete' || row.op === 'create';
+  };
+  return {
+    columns: {
+      id: { type: 'uuid' },
+      collection: { type: 'text', notNull: true },
+      record_id: { type: 'text', notNull: true },
+      op: { type: 'text', notNull: true },
+      actor: { type: 'text', notNull: true },
+      actor_id: { type: 'text', notNull: true },
+      actor_label: { type: 'text' },
+      on_behalf_of: { type: 'text' },
+      batch_id: { type: 'uuid' },
+      changed_fields: { type: 'text[]' },
+      before: { type: 'jsonb' },
+      after: { type: 'jsonb' },
+      revision: { type: 'text' },
+      scope: { type: 'jsonb' },
+      created_at: { type: 'timestamptz', notNull: true },
+    },
+    touch: 'created_at',
+    rls: { select: (_row, auth) => auth.role === 'authenticated', insert: itemWriter },
+  };
+}
+
+/**
+ * A `runRecordHistoryContract` setup: the media contract database plus the
+ * history table, the adapter with `history` on it (the fixture's redact and
+ * string cap). `failNextHistory` fails the next INSERT into the history table
+ * only (the record writes before it still succeed).
+ */
+export function fakeHistoryContractSetup(extra: Partial<Omit<SupabaseRecordAdapterOptions, 'schema' | 'client'>> = {}) {
+  return (fixture: HistoryContractFixture): HistoryContractSubject & { db: FakeSupabase } => {
+    const db = mediaContractDatabase(fixture, { [CONTRACT_HISTORY_TABLE]: historyTable() });
+    const collections = contractMappings();
+    collections.items = { ...collections.items!, gallery: contractGalleryMapping() };
+    let failHistory = false;
+    const adapter = createSupabaseRecordAdapter({
+      schema: fixture.schema,
+      collections,
+      history: { table: CONTRACT_HISTORY_TABLE, redact: fixture.history.redact, maxStringLength: fixture.history.maxStringLength },
+      client: (ctx) => {
+        const client = db.client(authOf(ctx.principal));
+        if (!failHistory) return client;
+        return {
+          ...client,
+          from: (table: string) => {
+            if (table !== CONTRACT_HISTORY_TABLE) return client.from(table);
+            failHistory = false;
+            db.failNextWrite('POST', { code: '42501', message: 'new row violates row-level security policy for table "mosto_cms_record_history"' }, 403);
+            return client.from(table);
+          },
+        } as typeof client;
+      },
+      onError: () => {},
+      ...extra,
+    });
+    return { adapter, db, failNextHistory: () => void (failHistory = true) };
   };
 }

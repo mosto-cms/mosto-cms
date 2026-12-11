@@ -3,6 +3,8 @@ export type { AdapterOp, StoreErrorInfo, SupabaseRecordAdapterOptions } from './
 export { isIdentifier, MappingError, resolveMappings } from './mapping.js';
 export type { GalleryMapping, RelationMapping, ResolvedGallery, ResolvedMapping, RightsProbe, RightsRow, RightsRule, ScopeValue, SupabaseCollectionMapping } from './mapping.js';
 export { mediaObjectName } from './media.js';
+export { decodeHistoryCursor, encodeHistoryCursor, resolveHistory } from './history.js';
+export type { ResolvedHistory, SupabaseHistoryColumns, SupabaseHistoryOptions } from './history.js';
 export { assertNotServiceRole, serviceRoleReason } from './guard.js';
 export { containsPattern, quoteValue } from './postgrest.js';
 export type {

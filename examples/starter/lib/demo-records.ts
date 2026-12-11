@@ -38,7 +38,10 @@ export function demoRows() {
     shop: [
       product('p-1', 'Red wine glass', 'Calice da rosso', 'glass', 12, 'c-1', '/gallery/wine.svg', { owner: CONTRIBUTOR }),
       product('p-2', 'Water tumbler', 'Bicchiere da acqua', 'glass', 6.5, 'c-1', '/gallery/wine.svg', { online: false }),
-      product('p-3', 'Olive oil 500 ml', 'Olio d’oliva 500 ml', 'food', 14.9, 'c-2', '/gallery/kitchen.svg', { owner: CONTRIBUTOR }),
+      product('p-3', 'Olive oil 500 ml', 'Olio d’oliva 500 ml', 'food', 14.9, 'c-2', '/gallery/kitchen.svg', {
+        owner: CONTRIBUTOR,
+        description: 'Cold pressed olive oil from Puglia, harvest 2025.',
+      }),
       product('p-4', 'Tomato passata', 'Passata di pomodoro', 'food', 3.8, 'c-2', '/gallery/kitchen.svg'),
       product('p-5', 'Linen tablecloth', 'Tovaglia di lino', 'linen', 48, 'c-3', '/gallery/table.svg'),
       product('p-6', 'Cotton napkins', 'Tovaglioli di cotone', 'linen', 18, 'c-3', '/gallery/table.svg', { stock: 0, owner: CONTRIBUTOR }),
@@ -82,6 +85,22 @@ export function demoRecords(): MemoryRecordAdapter {
     canRead,
     canWrite,
     newId: (c, n) => `${c.key === 'shop' ? 'p' : 'c'}-new-${n}`,
+    // The record history (kept in memory too). One earlier change by an AI assistant, to show how it looks.
+    history: {
+      seed: {
+        shop: {
+          'p-3': [
+            {
+              id: 'demo-ai-1',
+              date: new Date(Date.now() - 2 * 3600_000).toISOString(),
+              op: 'update',
+              actor: { id: 'demo-assistant', name: 'Assistant', label: 'Assistant', via: 'key', ai: true, onBehalfOf: 'anna@example.com' },
+              changes: [{ path: 'description', before: 'Cold pressed olive oil.', after: 'Cold pressed olive oil from Puglia, harvest 2025.' }],
+            },
+          ],
+        },
+      },
+    },
     // Photos of the `photos` gallery: uploads are kept in memory and served by app/demo-media.
     media: {
       url: (path) => `/demo-media/${path}`,

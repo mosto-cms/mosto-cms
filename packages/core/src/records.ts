@@ -20,6 +20,7 @@
  */
 import type { Access } from './cms.js';
 import { CmsError, type CmsErrorCode } from './errors.js';
+import type { RecordHistoryChange, RecordHistoryMedia, RecordHistoryOp, RecordWarning, WriteAudit } from './record-history.js';
 import {
   FILTER_OPS,
   LIST_KINDS,
@@ -57,6 +58,18 @@ export type Ctx = {
   /** The incoming HTTP request, when there is one (an adapter may read the host session from it). */
   request?: Request;
   signal?: AbortSignal;
+  /**
+   * Set by the core on every write call (create, update, remove, photo
+   * actions): who writes, for the record history. AI writes always carry
+   * `onBehalfOf`; the items of one bulk call share `batchId`.
+   */
+  audit?: WriteAudit;
+  /**
+   * Report something that failed AFTER a successful write (e.g. the history
+   * row could not be stored). The write stands; the core adds the code to the
+   * operation's `warnings`.
+   */
+  warn?: (code: RecordWarning) => void;
 };
 
 /**
@@ -125,15 +138,38 @@ export type QueryResult = {
 
 export type RecordRights = { update: boolean; remove: boolean };
 
+/** One change of one entry, newest first in `entryHistory`. */
 export type RecordHistoryEntry = {
-  /** Revision after this change, when the store knows it. */
+  /** The history row's own id, when the store has one. */
+  id?: string;
+  /** Revision of the entry after this change, when the store knows it (photo actions do not move it). */
   revision?: string;
   /** ISO 8601. */
   date: string;
-  op: 'create' | 'update' | 'delete';
-  actor: { id?: string; email?: string; name?: string; via?: PrincipalVia; ai?: boolean; onBehalfOf?: string };
-  changes?: Array<{ path: string; before: RecordValue | null; after: RecordValue | null }>;
+  op: RecordHistoryOp;
+  actor: {
+    id?: string;
+    email?: string;
+    name?: string;
+    /** How the person was called at the time (e-mail or name). */
+    label?: string;
+    via?: PrincipalVia;
+    /** True for an AI write; `onBehalfOf` names the person it acted for. */
+    ai?: boolean;
+    onBehalfOf?: string;
+  };
+  /** Field changes (create, update, delete): the changed fields only. */
+  changes?: RecordHistoryChange[];
+  /** Photo actions (`media_*`): what changed in the gallery. */
+  media?: RecordHistoryMedia;
+  /** Set when the change was one item of a bulk call. */
+  batchId?: string;
+  /** How many entries the bulk call changed (that the caller can see), when the store can tell. */
+  batchSize?: number;
 };
+
+/** A page of history (`entryHistory`): newest first; `next` is the cursor of the following page. */
+export type RecordHistoryPage = { entries: RecordHistoryEntry[]; next?: string };
 
 /**
  * Storage of a record collection. Implementations: `createMemoryRecordAdapter`
@@ -164,8 +200,16 @@ export interface RecordAdapter {
    * left out of the answer gets no rights.
    */
   permissions?(c: RecordCollectionDef, ids: string[], ctx: Ctx, entries?: readonly RecordEntry[]): Promise<Record<string, RecordRights>>;
-  /** Optional: the changes of one entry, newest first (e.g. from an audit table). */
-  history?(c: RecordCollectionDef, id: string, ctx: Ctx & { limit: number }): Promise<RecordHistoryEntry[]>;
+  /**
+   * Optional: the changes of one entry, newest first (e.g. from an audit
+   * table), at most `limit`, from `cursor` (the `next` of the previous page).
+   * An adapter with history stores one row after EVERY successful write
+   * (never after a refused one) with `ctx.audit`; when storing it fails, the
+   * write stands and the adapter calls `ctx.warn('history_failed')`.
+   */
+  history?(c: RecordCollectionDef, id: string, ctx: Ctx & { limit: number; cursor?: string }): Promise<RecordHistoryEntry[] | RecordHistoryPage>;
+  /** Optional, with `history`: whether this collection keeps one (default: every collection does). */
+  hasHistory?(c: RecordCollectionDef): boolean;
   /** Optional: the photos of `gallery` fields. Without it, galleries are hidden from entries and media ops are `unsupported`. */
   readonly media?: MediaAdapter;
 }
@@ -270,7 +314,7 @@ export type BulkItem = { id: string; baseRevision?: string };
 
 /** What happened to one entry of a bulk call. */
 export type BulkItemResult =
-  | { id: string; ok: true; /** New revision (`updateEntries`). */ revision?: string }
+  | { id: string; ok: true; /** New revision (`updateEntries`). */ revision?: string; /** Saved, but something after it failed (e.g. `history_failed`). */ warnings?: RecordWarning[] }
   | {
       id: string;
       ok: false;
@@ -283,7 +327,15 @@ export type BulkItemResult =
     };
 
 /** The answer of `updateEntries` / `deleteEntries`: one result per item, in the order sent. */
-export type BulkResult = { results: BulkItemResult[]; succeeded: number; failed: number };
+export type BulkResult = {
+  results: BulkItemResult[];
+  succeeded: number;
+  failed: number;
+  /** Every warning of the written items (e.g. `history_failed`); absent when none. */
+  warnings?: RecordWarning[];
+  /** The id the history rows of this call share (absent when nothing was written). */
+  batchId?: string;
+};
 
 /* ------------------------------ validation ------------------------------ */
 

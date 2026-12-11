@@ -269,6 +269,34 @@ details.mc-details summary{cursor:pointer;font-size:13px;color:var(--muted)}
 @keyframes mc-spin{to{transform:rotate(360deg)}}
 /* record photos (gallery) */
 .mc-gallery-note{max-width:62ch}
+.mc-rh{margin-top:36px;padding-top:24px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:14px}
+.mc-rh-title{font-size:18px;margin:0}
+.mc-rh-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:12px}
+.mc-rh-item{border:1px solid var(--line);border-radius:8px;padding:12px 14px;background:var(--white);display:flex;flex-direction:column;gap:8px;min-width:0}
+.mc-rh-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
+.mc-rh-op{font-weight:600}
+.mc-rh-who{overflow-wrap:anywhere;min-width:0}
+.mc-rh-when{margin-left:auto;font-size:13px}
+.mc-badge-ai{height:auto;min-height:22px;padding:2px 9px;background:var(--accent-soft);color:var(--ink);font-weight:500;white-space:normal;text-align:left}
+.mc-rh-batch,.mc-rh-media{margin:0;font-size:14px}
+.mc-rh-table{width:100%;border-collapse:collapse;font-size:14px;table-layout:fixed}
+.mc-rh-table th,.mc-rh-table td{text-align:left;vertical-align:top;padding:6px 8px;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.mc-rh-table thead th{border-top:0;color:var(--muted);font-weight:500;font-size:13px}
+.mc-rh-table thead th:last-child:not(:nth-child(3)){width:170px}
+.mc-rh-before{color:var(--ink-2)}
+.mc-rh-use{text-align:right}
+.mc-rh-more{align-self:flex-start}
+@media (max-width:480px){
+  .mc-rh-item{padding:10px 12px}
+  .mc-rh-when{margin-left:0;width:100%}
+  .mc-rh-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+  .mc-rh-table,.mc-rh-table tbody,.mc-rh-table tr,.mc-rh-table th,.mc-rh-table td{display:block;width:100%}
+  .mc-rh-table tr{border-top:1px solid var(--line);padding:6px 0}
+  .mc-rh-table th,.mc-rh-table td{border-top:0;padding:2px 0}
+  .mc-rh-table td[data-label]::before{content:attr(data-label) ": ";color:var(--muted)}
+  .mc-rh-use{text-align:left;padding-top:6px!important}
+  .mc-rh-use .mc-btn{min-height:40px}
+}
 .mc-photos{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:14px;margin:4px 0 0;padding:0;list-style:none}
 .mc-photo{display:flex;flex-direction:column;gap:8px;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--white);transition:border-color .15s,box-shadow .15s,opacity .15s}
 .mc-photo[draggable=true]{cursor:grab}

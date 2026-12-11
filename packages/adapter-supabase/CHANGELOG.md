@@ -4,6 +4,11 @@
 
 ### Patch Changes
 
+- Record history: the `history` option (`table`, `columns`, `scope`, `redact`, `limit`,
+  `maxStringLength`; per collection override or `false`): one row per successful write with
+  the user's own client, `history_failed` warning and `onError` (`historyWrite`) when it cannot
+  be stored, keyset pages, bulk sizes. Generic SQL: docs/sql/record-history.sql. The fake gains
+  `jsonb`; `fakeHistoryContractSetup`.
 - Row rights: `rights` is a rule on the row, a database probe `{ rpc, args? }` (one request
   per page, answers the editable ids or `{ id, update, remove }` rows) or a probe plus a rule
   `{ rpc, args?, rule, fields? }` (`fields`: what the rule reads, no re-read when the list has them); never one request per row, never a service key. The fake client

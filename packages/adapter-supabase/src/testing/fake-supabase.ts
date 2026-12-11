@@ -28,7 +28,7 @@
  * column types beyond the list below.
  */
 
-export type FakeColumnType = 'text' | 'uuid' | 'int' | 'numeric' | 'bool' | 'date' | 'timestamptz' | 'text[]';
+export type FakeColumnType = 'text' | 'uuid' | 'int' | 'numeric' | 'bool' | 'date' | 'timestamptz' | 'text[]' | 'jsonb';
 export type FakeColumn = { type: FakeColumnType; notNull?: boolean; unique?: boolean; default?: () => unknown };
 export type FakeRow = Record<string, unknown>;
 /** The JWT claims of the caller (`role`, `sub`, anything else your policies read). */
@@ -138,7 +138,25 @@ function castText(type: FakeColumnType, s: string): unknown {
     }
     case 'text[]':
       throw new Fail('42883', 'operator does not exist for text[] in this fake');
+    case 'jsonb':
+      try {
+        return JSON.parse(s);
+      } catch {
+        throw bad();
+      }
   }
+}
+
+/** JSON with sorted keys: jsonb compares by value, not by key order. */
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
+  if (v != null && typeof v === 'object') {
+    return `{${Object.keys(v as object)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(v ?? null);
 }
 
 /** A JSON body value as the column type (what `json_populate_record` would accept). */
@@ -166,6 +184,8 @@ function castJson(type: FakeColumnType, v: unknown, column: string): unknown {
     case 'text[]':
       if (Array.isArray(v) && v.every((x) => typeof x === 'string' || x === null)) return [...v];
       throw bad();
+    case 'jsonb':
+      return structuredClone(v);
     default:
       if (typeof v !== 'string') throw bad();
       return castText(type, v);
@@ -174,6 +194,11 @@ function castJson(type: FakeColumnType, v: unknown, column: string): unknown {
 
 function compare(a: unknown, b: unknown): number {
   if (typeof a === 'number' && typeof b === 'number') return a - b;
+  if ((a != null && typeof a === 'object') || (b != null && typeof b === 'object')) {
+    const x = canonical(a);
+    const y = canonical(b);
+    return x < y ? -1 : x > y ? 1 : 0;
+  }
   if (typeof a === 'boolean' && typeof b === 'boolean') return a === b ? 0 : a ? 1 : -1;
   const x = String(a);
   const y = String(b);

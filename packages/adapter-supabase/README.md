@@ -247,6 +247,67 @@ functions refuse request bodies over **4.5 MB**, so keep the gallery's `maxBytes
 about 3.3 MB (the default is 3,000,000 bytes). The admin compresses photos in the browser
 before sending (2000 px, WebP/JPEG at 0.82, aiming at 2.5 MB at most).
 
+## Record history
+
+One row per successful write in an append-only table of YOUR database, inserted with the same
+signed-in user's client as the write (never a service key), so its row-level security decides
+who may write and read history. A generic table with policies to adapt:
+[`docs/sql/record-history.sql`](../../docs/sql/record-history.sql).
+
+```ts
+createSupabaseRecordAdapter({
+  schema, client, collections,
+  history: {
+    table: 'mosto_cms_record_history',
+    // columns: { … },           // only if your names differ (defaults below)
+    // scope: (ctx) => ({ … }),  // default: each collection's own scope; false: none
+    redact: ['phone'],           // field paths never stored (adapter-wide: where the field exists)
+    limit: 50,                   // rows per page at most (1-100)
+    maxStringLength: 2000,       // strings longer than this are cut and marked
+  },
+});
+// per collection: collections.products.history = { redact: ['internalNote'] } (merged), or false.
+```
+
+| Column option | Default column | Type | Notes |
+|---|---|---|---|
+| `id` | `id` | uuid, default `gen_random_uuid()` | used to page |
+| `collection` | `collection` | text | |
+| `recordId` | `record_id` | text | |
+| `op` | `op` | text | `create`, `update`, `delete`, `media_upload`, `media_reorder`, `media_alt`, `media_remove` |
+| `actor` | `actor` | text | `human` or `ai` |
+| `actorId` | `actor_id` | text | the principal id (the Supabase user id with a host session) |
+| `actorLabel` | `actor_label` | text | e-mail or name at the time (may be `null`: not stored) |
+| `onBehalfOf` | `on_behalf_of` | text | set for AI writes |
+| `batchId` | `batch_id` | uuid | one bulk call (may be `null`) |
+| `changedFields` | `changed_fields` | text[] | (may be `null`) |
+| `before`, `after` | `before`, `after` | jsonb | `{ "<field path>": value }` of the changed fields only |
+| `revision` | `revision` | text | the record's revision after the write (may be `null`) |
+| `scope` | `scope` | jsonb | e.g. `{ "account_id": "…" }` (may be `null`: no scope stored or filtered) |
+| `createdAt` | `created_at` | timestamptz, default `now()` | used to page |
+
+- **What is stored**: create: the fields given (as saved); update: only the fields that
+  changed, before and after; delete: the row before; photo actions: photo ids, the description
+  before/after, the order before/after (never paths or bytes). `redact` fields are named with
+  `{ "$redacted": true }`; long strings become `{ "$truncated": true, "value", "length" }`.
+  `redact` also hides those fields in rows stored before it was set.
+- **Cost**: the update or delete reads the row once before writing (the update itself returns
+  the new values); a bulk call reads all its rows once (one `in()` request); a description
+  change reads the gallery once; then one `INSERT` per entry, without `select` (an insert policy
+  is enough). Reading a page: one request, plus one for the size of the bulk changes on it.
+- **A refused write stores nothing.** The row is inserted only after the write succeeded.
+- **Failure policy**: if the insert fails (policy, constraint, network), the write is **not**
+  undone and **not** reported as failed: the result carries `warnings: ['history_failed']`
+  and `onError` gets the raw error with `{ op: 'historyWrite', collection }` and no `returned`
+  code (a warning). Watch for it in your logs.
+- **Reading**: `entryHistory` reads `where collection = … and record_id = … [and scope = …]`,
+  newest first (`created_at desc, id desc`), keyset cursor. Rows your select policy hides are
+  simply not shown.
+- **Permissions to write in your policies**: insert only when `actor_id = auth.uid()` and the
+  user may write that record (for `delete` the record is gone: check the scope instead);
+  select for managers of the scope and for users who may read the record; no update, no delete
+  policy (append-only); nothing for `anon`. Retention and personal data: see the SQL file.
+
 ## What it guarantees
 
 - **Zero rows is never "saved".** With RLS, an `UPDATE` or `DELETE` on a row the person may not
@@ -285,11 +346,12 @@ before sending (2000 px, WebP/JPEG at 0.82, aiming at 2.5 MB at most).
 
 ```ts
 import { describe, it } from 'vitest';
-import { runMediaAdapterContract, runRecordAdapterContract } from '@mosto-cms/core/testing';
-import { fakeContractSetup, fakeMediaContractSetup } from '@mosto-cms/adapter-supabase/testing';
+import { runMediaAdapterContract, runRecordAdapterContract, runRecordHistoryContract } from '@mosto-cms/core/testing';
+import { fakeContractSetup, fakeHistoryContractSetup, fakeMediaContractSetup } from '@mosto-cms/adapter-supabase/testing';
 
 runRecordAdapterContract(fakeContractSetup(), { describe, it });
 runMediaAdapterContract(fakeMediaContractSetup(), { describe, it }); // photos (gallery mapping)
+runRecordHistoryContract(fakeHistoryContractSetup(), { describe, it }); // record history (history option)
 ```
 
 `@mosto-cms/adapter-supabase/testing` exports `createFakeSupabase`, an in-memory fake of a
@@ -303,6 +365,6 @@ file header and `test/integration.sql`) before trusting a new setup.
 ## Not in this version
 
 Private buckets with signed URLs (pass your own `url`), signed direct uploads from the browser
-(files go through the protocol request), record history (an audit table), embedded resources and JSON
+(files go through the protocol request), embedded resources and JSON
 columns, per-field database transforms. `@supabase/supabase-js` is an optional peer: the
 adapter only needs an object with its builder methods. Node.js 20+ and edge runtimes. MIT.

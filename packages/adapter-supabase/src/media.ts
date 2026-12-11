@@ -14,7 +14,7 @@
  *   in the database). Not atomic: if a step fails, the positions already
  *   changed are put back; if that fails too, `partial_failure`.
  */
-import { CmsError, isCmsError, type Ctx, type FieldDef, type MediaAdapter, type MediaFile, type MediaItem, type RecordCollectionDef } from '@mosto-cms/core';
+import { CmsError, isCmsError, type Ctx, type FieldDef, type MediaAdapter, type MediaFile, type MediaItem, type RecordCollectionDef, type mediaHistoryDiff } from '@mosto-cms/core';
 import type { AdapterOp, StoreErrorInfo } from './adapter.js';
 import type { PostgrestClientLike, PostgrestErrorLike, PostgrestResponseLike, StorageBucketLike, StorageErrorLike, StorageResponseLike } from './client.js';
 import type { ResolvedGallery, ResolvedMapping } from './mapping.js';
@@ -32,6 +32,18 @@ export type MediaHelpers = {
   rowsOf(res: PostgrestResponseLike, op: AdapterOp, m: ResolvedMapping): Row[];
   storeError(e: PostgrestErrorLike | null, status: number | undefined, op: AdapterOp, m: ResolvedMapping): CmsError;
   report(error: unknown, info: StoreErrorInfo): void;
+  /** The collection keeps a history (then a description change reads the old one first). */
+  historyOn(m: ResolvedMapping): boolean;
+  /** One history row after a successful photo action (never throws: a failure warns). */
+  history(
+    client: PostgrestClientLike,
+    m: ResolvedMapping,
+    field: string,
+    recordId: string,
+    ctx: Ctx,
+    op: 'media_upload' | 'media_reorder' | 'media_alt' | 'media_remove',
+    change: Parameters<typeof mediaHistoryDiff>[2],
+  ): Promise<void>;
 };
 
 const INVALID_INPUT = new Set(['22P02', '22007', '22008', '22003', '22023']);
@@ -260,7 +272,9 @@ export function createSupabaseMedia(h: MediaHelpers): MediaAdapter {
         }
         throw failure;
       }
-      return toItem(bucket, g, saved as Row, current.length);
+      const item = toItem(bucket, g, saved as Row, current.length);
+      await h.history(client, m, field.path, recordId, ctx, 'media_upload', { ids: [item.id], altAfter: item.alt });
+      return item;
     },
 
     async reorder(c, field, recordId, ids, ctx) {
@@ -312,12 +326,15 @@ export function createSupabaseMedia(h: MediaHelpers): MediaAdapter {
         }
         throw err;
       }
+      if (done.length > 0) await h.history(client, m, field.path, recordId, ctx, 'media_reorder', { ids, orderBefore: current.map((r) => str(r[g.id])), orderAfter: ids });
     },
 
     async update(c, field, recordId, mediaId, patch, ctx) {
       const { m, g, child } = galleryOf(c, field);
       if (!g.alt) throw new CmsError('unsupported', `the gallery "${field.path}" stores no descriptions`);
       const client = await h.clientFor(ctx, 'mediaUpdate', m);
+      // History: the description before (one read, only when the collection keeps a history).
+      const was = h.historyOn(m) ? (await rows(client, g, child, recordId, 'mediaUpdate')).find((r) => str(r[g.id]) === mediaId) : undefined;
       const b = client.from(g.table).update({ [g.alt]: patch.alt }).eq(g.id, mediaId).eq(g.foreignKey, recordId).select(g.id);
       const res = await h.run(b, 'mediaUpdate', child);
       if (res.error) {
@@ -330,6 +347,8 @@ export function createSupabaseMedia(h: MediaHelpers): MediaAdapter {
           ? new CmsError('forbidden', `you may not change the photos of entry "${recordId}"`, { id: recordId })
           : new CmsError('not_found', `no photo "${mediaId}" in entry "${recordId}"`);
       }
+      const before = was && g.alt ? was[g.alt] : null;
+      await h.history(client, m, field.path, recordId, ctx, 'media_alt', { ids: [mediaId], altBefore: typeof before === 'string' ? before : null, altAfter: patch.alt });
     },
 
     async remove(c, field, recordId, mediaId, ctx) {
@@ -367,6 +386,8 @@ export function createSupabaseMedia(h: MediaHelpers): MediaAdapter {
           cause: err.code,
         });
       }
+      const alt = g.alt ? found[g.alt] : null;
+      await h.history(client, m, field.path, recordId, ctx, 'media_remove', { ids: [mediaId], altBefore: typeof alt === 'string' ? alt : null });
     },
 
     async clear(c, field, recordId, ctx) {
