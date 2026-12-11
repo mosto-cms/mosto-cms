@@ -6,6 +6,7 @@
 
 - The host's roles (`resolvePrincipal`) are matched against each record collection's `roles`;
   the bulk operations go through the same handler.
+- The protocol route's request body limit also fits the largest `gallery` `maxBytes`.
 
 ## 0.1.0-alpha.5
 

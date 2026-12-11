@@ -59,8 +59,11 @@ export type Ctx = {
   signal?: AbortSignal;
 };
 
-/** A value of a record field. `null` clears an optional field. */
-export type RecordValue = string | number | boolean | string[] | null;
+/**
+ * A value of a record field. `null` clears an optional field. A `gallery`
+ * holds `MediaItem[]` (read-only in entry writes).
+ */
+export type RecordValue = string | number | boolean | string[] | MediaItem[] | null;
 
 /** Field values of a record, keyed by field path (flat: `{ "it.title": "…", "price": 10 }`). */
 export type Values = Record<string, RecordValue>;
@@ -163,29 +166,79 @@ export interface RecordAdapter {
   permissions?(c: RecordCollectionDef, ids: string[], ctx: Ctx, entries?: readonly RecordEntry[]): Promise<Record<string, RecordRights>>;
   /** Optional: the changes of one entry, newest first (e.g. from an audit table). */
   history?(c: RecordCollectionDef, id: string, ctx: Ctx & { limit: number }): Promise<RecordHistoryEntry[]>;
+  /** Optional: the photos of `gallery` fields. Without it, galleries are hidden from entries and media ops are `unsupported`. */
+  readonly media?: MediaAdapter;
 }
 
-/** Where an upload goes. */
-export type MediaTarget = { collection: string; id?: string; field: string };
-export type MediaFileMeta = { filename: string; contentType: string; bytes: number };
 /**
- * How the browser sends the bytes: to a signed URL (`signed`), or with the
- * caller's own storage client at `path` (`direct`).
+ * One photo of a `gallery` field, as the protocol returns it (ordered by
+ * `position`; position 0 is the cover).
  */
-export type MediaUpload =
-  | { kind: 'signed'; path: string; method: 'PUT' | 'POST'; url: string; headers?: Record<string, string>; fields?: Record<string, string> }
-  | { kind: 'direct'; path: string };
+export type MediaItem = {
+  /** Opaque id of the photo (its child row), unique within the gallery. */
+  id: string;
+  /** Public URL of the file. */
+  url: string;
+  /** Description for screen readers and search engines. */
+  alt: string | null;
+  /** 0-based place in the gallery, as the core numbers it (the store may keep gaps). */
+  position: number;
+};
+
+/** A file the core has already checked (type sniffed from its bytes, size, extension). */
+export type MediaFile = {
+  bytes: Uint8Array;
+  /** One of the gallery's accepted MIME types, matching the bytes. */
+  contentType: string;
+  /** Extension from the content type (`jpg`, `png`, `webp`, `avif`, `gif`), never from a file name. */
+  ext: string;
+  /** Same as `bytes.length`. */
+  size: number;
+};
 
 /**
- * Media storage for record collections (e.g. a storage bucket). Interface only
- * in this version: no implementation ships yet. File collections keep
- * committing uploads to the repository (`uploadAsset`).
+ * The photos of record collections (`gallery` fields): child rows plus files
+ * in a storage bucket. Exposed as `RecordAdapter.media`; implementations:
+ * `createMemoryRecordAdapter({ media: true })` (tests) and
+ * `@mosto-cms/adapter-supabase` (a `gallery` mapping). Run
+ * `runMediaAdapterContract` from `@mosto-cms/core/testing` against yours.
+ *
+ * The core checks before every call: the caller may write the collection, the
+ * record exists and is visible (`get`), the field is a writable gallery, and
+ * the file (type from its first bytes, size), the count (`maxItems`) and the
+ * description (`altRequired`, `altMaxLength`). The adapter runs with the
+ * caller's own identity, so the store's permissions decide row by row, and:
+ * - a write the store refuses MUST throw (`forbidden`, `not_found`), never
+ *   resolve as if it was saved;
+ * - `upload` stores the file first, then adds the row at the end; when the row
+ *   is refused it removes the file again (no orphan files);
+ * - `remove` deletes the file FIRST, then the row (storage permissions often
+ *   check the parent record, which a later step may change); a failure after
+ *   the file is gone is reported as `partial_failure`, never as success;
+ * - `reorder` gets every id of the gallery in the new order; an id that does
+ *   not belong to the record, or a missing one, is `conflict` (the gallery
+ *   changed since it was read). After it, positions have no duplicates.
  */
 export interface MediaAdapter {
   readonly name: string;
-  createUpload(target: MediaTarget, file: MediaFileMeta, ctx: Ctx): Promise<MediaUpload>;
-  remove(path: string, ctx: Ctx): Promise<void>;
-  publicUrl(path: string): string;
+  /** The photos of one record, ordered by position (then id). */
+  list(c: RecordCollectionDef, field: FieldDef, recordId: string, ctx: Ctx): Promise<MediaItem[]>;
+  /** The first photo (the cover) of each record, for list views. Records with no photo are absent. */
+  covers(c: RecordCollectionDef, field: FieldDef, recordIds: string[], ctx: Ctx): Promise<Record<string, MediaItem>>;
+  /** Store the file, then add its row at the end. Refused row → the stored file is removed again. */
+  upload(c: RecordCollectionDef, field: FieldDef, recordId: string, file: MediaFile & { alt: string | null }, ctx: Ctx): Promise<MediaItem>;
+  /** New order: `ids` is every photo of the gallery, first = cover. */
+  reorder(c: RecordCollectionDef, field: FieldDef, recordId: string, ids: string[], ctx: Ctx): Promise<void>;
+  /** Change a photo's description. */
+  update(c: RecordCollectionDef, field: FieldDef, recordId: string, mediaId: string, patch: { alt: string | null }, ctx: Ctx): Promise<void>;
+  /** Delete one photo: its file first, then its row. */
+  remove(c: RecordCollectionDef, field: FieldDef, recordId: string, mediaId: string, ctx: Ctx): Promise<void>;
+  /**
+   * Delete every file of a record's gallery (and its rows when the store does
+   * not cascade), BEFORE the record itself is deleted. Nothing removable while
+   * files exist → `forbidden`.
+   */
+  clear(c: RecordCollectionDef, field: FieldDef, recordId: string, ctx: Ctx): Promise<{ removed: number }>;
 }
 
 /**
@@ -193,9 +246,23 @@ export interface MediaAdapter {
  * A bulk call sends ONE event with the ids that were written (never the failed ones).
  */
 export type RecordWriteEvent = {
-  op: 'createEntry' | 'updateEntry' | 'deleteEntry' | 'updateEntries' | 'deleteEntries';
+  op:
+    | 'createEntry'
+    | 'updateEntry'
+    | 'deleteEntry'
+    | 'updateEntries'
+    | 'deleteEntries'
+    | 'uploadRecordMedia'
+    | 'reorderRecordMedia'
+    | 'updateRecordMedia'
+    | 'removeRecordMedia';
   collection: string;
+  /** The record(s) written (for media ops: the record whose gallery changed). */
   ids: string[];
+  /** Media ops: the gallery field. */
+  field?: string;
+  /** Media ops: the photos added, changed or removed. */
+  mediaIds?: string[];
 };
 
 /** One entry named by a bulk call, with the revision the caller read (optional for people, required for AI). */
@@ -312,6 +379,9 @@ export function checkRecordValue(field: FieldDef, value: unknown): ValueIssue | 
       return isDateValue(field, value)
         ? null
         : bad('format', field.time ? 'expects an RFC 3339 date-time' : 'expects a date as YYYY-MM-DD');
+    case 'gallery':
+      // Photos change through the media operations; a gallery value is never written.
+      return bad('type', 'a gallery is changed with the media operations');
     case 'relation':
       if (typeof value !== 'string' || value.length === 0) return bad('type', 'expects the id of an entry');
       if (value.length > MAX_ID_LENGTH || CONTROL_CHARS.test(value) || /[\r\n]/.test(value)) {
@@ -366,6 +436,13 @@ export function validateRecordValues(
     }
     if (field.readOnly) {
       throw new CmsError('field_not_editable', `"${path}" of "${c.key}" is read-only`, { collection: c.key, path, reason: 'read_only' });
+    }
+    if (field.kind === 'gallery') {
+      throw new CmsError('field_not_editable', `"${path}" of "${c.key}" is a gallery: change it with uploadRecordMedia, reorderRecordMedia, updateRecordMedia, removeRecordMedia`, {
+        collection: c.key,
+        path,
+        reason: 'media_field',
+      });
     }
     if (opts.actor === 'ai' && field.ai?.locked) {
       throw new CmsError('field_not_editable', `"${path}" of "${c.key}" is locked for AI`, { collection: c.key, path, reason: 'ai_locked' });
@@ -525,6 +602,8 @@ export function fenceValues(c: RecordCollectionDef, values: unknown): Values {
   const out: Values = {};
   if (values == null || typeof values !== 'object') return out;
   for (const f of c.fields) {
+    // Gallery values come from the media adapter only (the core adds them).
+    if (f.kind === 'gallery') continue;
     if (Object.prototype.hasOwnProperty.call(values, f.path)) {
       const v = (values as Record<string, unknown>)[f.path];
       out[f.path] = (v === undefined ? null : v) as RecordValue;

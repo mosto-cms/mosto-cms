@@ -77,6 +77,21 @@ function canWrite(c: RecordCollectionDef, row: { id: string | null; values: Valu
 /** One store per server process (route handlers may load this module more than once). */
 export function demoRecords(): MemoryRecordAdapter {
   const g = globalThis as { [KEY]?: MemoryRecordAdapter };
-  g[KEY] ??= createMemoryRecordAdapter({ rows: demoRows(), canRead, canWrite, newId: (c, n) => `${c.key === 'shop' ? 'p' : 'c'}-new-${n}` });
+  g[KEY] ??= createMemoryRecordAdapter({
+    rows: demoRows(),
+    canRead,
+    canWrite,
+    newId: (c, n) => `${c.key === 'shop' ? 'p' : 'c'}-new-${n}`,
+    // Photos of the `photos` gallery: uploads are kept in memory and served by app/demo-media.
+    media: {
+      url: (path) => `/demo-media/${path}`,
+      photos: {
+        shop: {
+          'p-1': { photos: [{ url: '/gallery/wine.svg', alt: 'Red wine glass on a table' }, { url: '/gallery/table.svg', alt: null }] },
+          'p-3': { photos: [{ url: '/gallery/kitchen.svg', alt: 'Olive oil bottle' }] },
+        },
+      },
+    },
+  });
   return g[KEY];
 }

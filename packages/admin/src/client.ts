@@ -22,6 +22,7 @@ export type ErrorCode =
   | 'invalid_schema'
   | 'validation_failed'
   | 'internal'
+  | 'partial_failure'
   | 'network';
 
 export class AdminError extends Error {

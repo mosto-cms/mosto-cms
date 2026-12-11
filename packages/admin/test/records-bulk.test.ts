@@ -22,7 +22,7 @@ const info = {
   list: { columns: [], search: [], filters: [], sort: { fields: [], default: null }, pageSize: 25 },
   status: { field: 'online', published: true, draft: false },
   bulk: { status: true, fields: [], delete: true, maxItems: 50 },
-  capabilities: { query: true, create: true, update: true, delete: true, history: false, permissions: false, bulkUpdate: true, bulkDelete: true },
+  capabilities: { query: true, create: true, update: true, delete: true, history: false, permissions: false, bulkUpdate: true, bulkDelete: true, media: false },
 } as RecordCollectionInfo;
 
 const t = translator('en');

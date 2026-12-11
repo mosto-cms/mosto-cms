@@ -47,7 +47,9 @@
 import {
   CmsError,
   createCms,
+  galleryOptions,
   handleRequest,
+  isRecordCollection,
   mediaConfig,
   negotiateProtocol,
   PROTOCOL_HEADER,
@@ -178,9 +180,19 @@ function assertSessionRequest(site: MostoCmsSite, request: Request): void {
   }
 }
 
-/** Largest accepted body: an upload of `media.maxBytes` in base64, plus room for JSON. */
+/**
+ * Largest accepted body: the largest upload the schema allows (`media.maxBytes`,
+ * or a record gallery's `maxBytes`) in base64, plus room for JSON. On Vercel
+ * the platform refuses bodies over 4.5 MB before this handler runs.
+ */
 function maxBodyBytes(site: MostoCmsSite): number {
-  return Math.ceil((mediaConfig(site.getSchema()).maxBytes * 4) / 3) + 64 * 1024;
+  const schema = site.getSchema();
+  let largest = mediaConfig(schema).maxBytes;
+  for (const c of schema.collections) {
+    if (!isRecordCollection(c)) continue;
+    for (const f of c.fields) if (f.kind === 'gallery') largest = Math.max(largest, galleryOptions(f).maxBytes);
+  }
+  return Math.ceil((largest * 4) / 3) + 64 * 1024;
 }
 
 async function readJson(request: Request, limit: number): Promise<unknown> {

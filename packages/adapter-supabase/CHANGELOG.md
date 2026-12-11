@@ -8,6 +8,10 @@
   per page, answers the editable ids or `{ id, update, remove }` rows) or a probe plus a rule
   `{ rpc, args?, rule, fields? }` (`fields`: what the rule reads, no re-read when the list has them); never one request per row, never a service key. The fake client
   supports `rpc` (`functions`). Bulk changes use the existing zero-row rule per entry.
+- Photos: a `gallery` mapping (child table + Storage bucket, the user's own client for both).
+  File first then row on upload (with cleanup), file first then row on remove, positions
+  rewritten on reorder (not atomic; put back on failure), random uuid object names. The fake
+  gains Storage; `fakeMediaContractSetup` runs the media contract. See the README.
 
 ## 0.1.0-alpha.5
 

@@ -19,6 +19,12 @@ export const ERROR_CODES = [
   'unsupported',
   'invalid_schema',
   'internal',
+  /**
+   * `mosto-cms/2`: an operation made of several steps stopped half-way (e.g.
+   * a photo's file was deleted but its row was not). `details` say what was
+   * done and what was not. Never a success.
+   */
+  'partial_failure',
 ] as const;
 
 export type CmsErrorCode = (typeof ERROR_CODES)[number];
@@ -37,6 +43,7 @@ export const ERROR_HTTP_STATUS: Record<CmsErrorCode, number> = {
   unsupported: 422,
   invalid_schema: 500,
   internal: 500,
+  partial_failure: 500,
 };
 
 export class CmsError extends Error {

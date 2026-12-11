@@ -22,6 +22,7 @@ import {
 import type { PostgrestClientLike, PostgrestErrorLike, PostgrestFilterLike, PostgrestResponseLike, SupabaseLike } from './client.js';
 import { assertNotServiceRole } from './guard.js';
 import { isIdentifier, resolveMappings, type ResolvedMapping, type ScopeValue, type SupabaseCollectionMapping } from './mapping.js';
+import { createSupabaseMedia } from './media.js';
 import {
   applyIn,
   applySearch,
@@ -35,7 +36,20 @@ import {
 
 type MaybePromise<T> = T | Promise<T>;
 
-export type AdapterOp = 'query' | 'get' | 'create' | 'update' | 'remove' | 'permissions';
+export type AdapterOp =
+  | 'query'
+  | 'get'
+  | 'create'
+  | 'update'
+  | 'remove'
+  | 'permissions'
+  | 'mediaList'
+  | 'mediaCovers'
+  | 'mediaUpload'
+  | 'mediaReorder'
+  | 'mediaUpdate'
+  | 'mediaRemove'
+  | 'mediaClear';
 
 /** What `onError` gets besides the raw error. */
 export type StoreErrorInfo = {
@@ -637,6 +651,28 @@ export function createSupabaseRecordAdapter(options: SupabaseRecordAdapterOption
     }
     for (const id of ids) out[id] ??= { update: false, remove: false };
     return out;
+  }
+
+  if ([...mappings.values()].some((m) => m.galleries.size > 0)) {
+    // Photos of gallery fields: child tables + Storage, same client, same error handling.
+    (adapter as { media?: RecordAdapter['media'] }).media = createSupabaseMedia({
+      name,
+      mappingOf,
+      async visible(client, m, recordId, ctx, op) {
+        const scope = await scopeOf(m, ctx, op);
+        const res = await run(applyScope(client.from(m.table).select(m.id).eq(m.id, recordId), scope).maybeSingle(), op, m);
+        if (res.error) {
+          if (INVALID_INPUT.has(res.error.code ?? '')) return false;
+          throw storeError(res.error, res.status, op, m);
+        }
+        return rowsOf(res, op, m).length === 1;
+      },
+      clientFor,
+      run: (p, op, m) => run(p as { then: PostgrestFilterLike['then'] }, op, m),
+      rowsOf,
+      storeError,
+      report,
+    });
   }
 
   if (anyRights) {

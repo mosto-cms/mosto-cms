@@ -33,7 +33,21 @@ export type FormInputs = Record<string, FormInput>;
  * available yet), so the form shows them without changing them.
  */
 export function isWritable(field: FieldDef): boolean {
-  return !field.readOnly && !isMediaKind(field.kind);
+  return !field.readOnly && !isMediaKind(field.kind) && field.kind !== 'gallery';
+}
+
+/** Kinds a list cell shows as a thumbnail: an image, or a gallery's first photo (its cover). */
+export function isThumbKind(kind: string | undefined): boolean {
+  return kind === 'image' || kind === 'gallery';
+}
+
+/** The thumbnail address of a list cell, or ''. */
+export function thumbOf(field: FieldDef, value: RecordValue | undefined): string {
+  if (field.kind === 'gallery') {
+    const first = Array.isArray(value) ? (value[0] as unknown) : null;
+    return first && typeof first === 'object' && typeof (first as { url?: unknown }).url === 'string' ? (first as { url: string }).url : '';
+  }
+  return typeof value === 'string' ? value : '';
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');
@@ -56,6 +70,9 @@ export function localInputToIso(local: string): string {
 export function toInput(field: FieldDef, value: RecordValue | undefined): FormInput {
   const v = value ?? null;
   switch (field.kind) {
+    case 'gallery':
+      // Photos are not a form input: the photo grid saves them on its own.
+      return null;
     case 'boolean':
       return typeof v === 'boolean' ? v : null;
     case 'list':

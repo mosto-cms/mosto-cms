@@ -578,3 +578,5 @@ export function runRecordAdapterContract(
   if (runner.describe) runner.describe(runner.name ?? 'record adapter contract', register);
   else register();
 }
+
+export * from './media-contract.js';

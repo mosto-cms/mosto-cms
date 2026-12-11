@@ -8,6 +8,8 @@ import { CmsError } from './errors.js';
 import type {
   Ctx,
   Filter,
+  MediaAdapter,
+  MediaItem,
   Query,
   RecordAdapter,
   RecordEntry,
@@ -15,7 +17,7 @@ import type {
   RecordValue,
   Values,
 } from './records.js';
-import { recordListConfig, type RecordCollectionDef } from './schema.js';
+import { recordListConfig, type FieldDef, type RecordCollectionDef } from './schema.js';
 
 type Row = { id: string; values: Values; revision: string };
 
@@ -34,13 +36,38 @@ export type MemoryRecordAdapterOptions = {
   canWrite?(c: RecordCollectionDef, row: { id: string | null; values: Values }, ctx: Ctx, op: 'create' | 'update' | 'remove'): boolean;
   /** Id of a new row. Default: `<collection>-<n>`. */
   newId?(c: RecordCollectionDef, n: number): string;
+  /**
+   * Store photos of `gallery` fields (a `MediaAdapter` as `adapter.media`).
+   * `true`, or options: initial photos per collection → record id → field
+   * (`{ id?, alt? }`, a small fake file is stored for each), and the public
+   * URL of a stored file (default `/media/<path>`). Writes follow `canWrite`
+   * with op `update` on the parent record, like a storage policy that checks it.
+   */
+  media?:
+    | boolean
+    | {
+        /** `url`: a fixed address for a seeded photo (e.g. a static file of the demo). */
+        photos?: Record<string, Record<string, Record<string, Array<{ id?: string; alt?: string | null; url?: string }>>>>;
+        url?(path: string): string;
+      };
 };
+
+/** A stored photo row of the memory adapter. */
+export type MemoryMediaRow = { id: string; path: string; position: number; alt: string | null };
 
 export type MemoryRecordAdapter = RecordAdapter & {
   /** A copy of a collection's rows (including the ones nobody may read), for assertions. */
   rows(collection: string): Array<{ id: string; values: Values; revision: string }>;
   /** Count of calls per method, for tests that prove a call never reached the store. */
   readonly calls: Record<'query' | 'get' | 'create' | 'update' | 'remove' | 'permissions' | 'history', number>;
+  /** Paths of the stored files (photos), sorted. */
+  objects(): string[];
+  /** The bytes of a stored file (uploads only; seeded photos have none), e.g. to serve it in a demo. */
+  object(path: string): { bytes: Uint8Array; contentType: string } | null;
+  /** Photo rows of one gallery, in stored order (including positions as stored). */
+  mediaRows(collection: string, id: string, field: string): MemoryMediaRow[];
+  /** Make the next photo step fail as a store would: the file step or the row step (tests of compensation and partial failures). */
+  failNextMedia(step: 'file' | 'row', code?: 'forbidden' | 'internal'): void;
 };
 
 function compare(a: unknown, b: unknown): number {
@@ -133,9 +160,154 @@ export function createMemoryRecordAdapter(options: MemoryRecordAdapterOptions = 
     return row;
   }
 
+  /* ------------------------------- photos ------------------------------- */
+  const mediaOpts = options.media === true ? {} : options.media || null;
+  const objects = new Map<string, { size: number; bytes?: Uint8Array; contentType?: string }>();
+  const fixedUrls = new Map<string, string>();
+  const galleries = new Map<string, MemoryMediaRow[]>();
+  let mediaCounter = 0;
+  let fault: { step: 'file' | 'row'; code: 'forbidden' | 'internal' } | null = null;
+  const gKey = (c: string, id: string, f: string) => `${c}\n${id}\n${f}`;
+  const gallery = (c: RecordCollectionDef, id: string, f: FieldDef): MemoryMediaRow[] => {
+    const k = gKey(c.key, id, f.path);
+    let g = galleries.get(k);
+    if (!g) galleries.set(k, (g = []));
+    return g;
+  };
+  const urlOf = (path: string) => fixedUrls.get(path) ?? (mediaOpts && 'url' in mediaOpts && mediaOpts.url ? mediaOpts.url(path) : `/media/${path}`);
+  const ordered = (g: MemoryMediaRow[]) => [...g].sort((a, b) => a.position - b.position || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const toItem = (r: MemoryMediaRow, i: number): MediaItem => ({ id: r.id, url: urlOf(r.path), alt: r.alt, position: i });
+  const takeFault = (step: 'file' | 'row') => {
+    if (fault?.step !== step) return;
+    const f = fault;
+    fault = null;
+    throw new CmsError(f.code, f.code === 'forbidden' ? `the store refused the ${step}` : `the ${step} step failed`);
+  };
+  /** The parent record, visible and writable (like a storage policy that checks the parent row). */
+  const mediaParent = (c: RecordCollectionDef, id: string, ctx: Ctx, write: boolean): Row => {
+    const row = table(c).find((r) => r.id === id);
+    if (!row || !canRead(c, row, ctx)) throw new CmsError('not_found', `no entry "${id}" in "${c.key}"`);
+    if (write && !canWrite(c, row, ctx, 'update')) throw new CmsError('forbidden', `you may not change the photos of entry "${id}" of "${c.key}"`, { id });
+    return row;
+  };
+  const newMediaId = () => `photo-${(++mediaCounter).toString().padStart(4, '0')}`;
+  if (mediaOpts && 'photos' in mediaOpts && mediaOpts.photos) {
+    for (const [ck, byId] of Object.entries(mediaOpts.photos)) {
+      for (const [rid, byField] of Object.entries(byId)) {
+        for (const [fp, list] of Object.entries(byField)) {
+          const g: MemoryMediaRow[] = [];
+          list.forEach((p, i) => {
+            const id = p.id ?? newMediaId();
+            const path = `${ck}/${rid}/${id}.jpg`;
+            objects.set(path, { size: 3 });
+            if (p.url) fixedUrls.set(path, p.url);
+            g.push({ id, path, position: i, alt: p.alt ?? null });
+          });
+          galleries.set(gKey(ck, rid, fp), g);
+        }
+      }
+    }
+  }
+
+  const media: MediaAdapter | undefined = mediaOpts
+    ? {
+        name: 'memory-media',
+        async list(c, f, id, ctx) {
+          mediaParent(c, id, ctx, false);
+          return ordered(gallery(c, id, f)).map(toItem);
+        },
+        async covers(c, f, ids, ctx) {
+          const out: Record<string, MediaItem> = {};
+          for (const id of ids) {
+            const row = table(c).find((r) => r.id === id);
+            if (!row || !canRead(c, row, ctx)) continue;
+            const first = ordered(gallery(c, id, f))[0];
+            if (first) out[id] = toItem(first, 0);
+          }
+          return out;
+        },
+        async upload(c, f, id, file, ctx) {
+          mediaParent(c, id, ctx, true);
+          const mediaId = newMediaId();
+          const path = `${c.key}/${id}/${globalThis.crypto.randomUUID()}.${file.ext}`;
+          takeFault('file');
+          objects.set(path, { size: file.size, bytes: file.bytes.slice(), contentType: file.contentType });
+          try {
+            takeFault('row');
+          } catch (err) {
+            objects.delete(path); // compensation: no orphan file
+            throw err;
+          }
+          const g = gallery(c, id, f);
+          const position = g.reduce((m, r) => Math.max(m, r.position + 1), 0);
+          g.push({ id: mediaId, path, position, alt: file.alt });
+          return { id: mediaId, url: urlOf(path), alt: file.alt, position: ordered(g).findIndex((r) => r.id === mediaId) };
+        },
+        async reorder(c, f, id, ids, ctx) {
+          mediaParent(c, id, ctx, true);
+          const g = gallery(c, id, f);
+          if (ids.length !== g.length || !ids.every((x) => g.some((r) => r.id === x))) {
+            throw new CmsError('conflict', 'the photos changed since they were read', { reason: 'media_changed' });
+          }
+          takeFault('row');
+          ids.forEach((x, i) => {
+            (g.find((r) => r.id === x) as MemoryMediaRow).position = i;
+          });
+        },
+        async update(c, f, id, mediaId, patch, ctx) {
+          mediaParent(c, id, ctx, true);
+          const r = gallery(c, id, f).find((x) => x.id === mediaId);
+          if (!r) throw new CmsError('not_found', `no photo "${mediaId}"`);
+          takeFault('row');
+          r.alt = patch.alt;
+        },
+        async remove(c, f, id, mediaId, ctx) {
+          mediaParent(c, id, ctx, true);
+          const g = gallery(c, id, f);
+          const r = g.find((x) => x.id === mediaId);
+          if (!r) throw new CmsError('not_found', `no photo "${mediaId}"`);
+          takeFault('file'); // nothing done yet: the plain error
+          objects.delete(r.path); // the file FIRST
+          try {
+            takeFault('row');
+          } catch (err) {
+            throw new CmsError('partial_failure', 'the file was deleted but its row was not', {
+              done: ['file'],
+              failed: ['row'],
+              cause: (err as CmsError).code,
+            });
+          }
+          g.splice(g.indexOf(r), 1);
+        },
+        async clear(c, f, id, ctx) {
+          mediaParent(c, id, ctx, true);
+          const g = gallery(c, id, f);
+          takeFault('file');
+          for (const r of g) objects.delete(r.path);
+          const removed = g.length;
+          g.length = 0;
+          return { removed };
+        },
+      }
+    : undefined;
+
   const adapter: MemoryRecordAdapter = {
     name: 'memory-records',
     calls,
+    ...(media ? { media } : {}),
+    objects() {
+      return [...objects.keys()].sort();
+    },
+    object(path) {
+      const o = objects.get(path);
+      return o?.bytes ? { bytes: o.bytes.slice(), contentType: o.contentType ?? 'application/octet-stream' } : null;
+    },
+    mediaRows(collection, id, field) {
+      return structuredClone(galleries.get(gKey(collection, id, field)) ?? []);
+    },
+    failNextMedia(step, code = 'forbidden') {
+      fault = { step, code };
+    },
 
     async query(c, q: Query, ctx) {
       calls.query++;
@@ -215,6 +387,8 @@ export function createMemoryRecordAdapter(options: MemoryRecordAdapterOptions = 
       calls.remove++;
       writable(c, id, ctx, 'remove');
       tables.set(c.key, table(c).filter((r) => r.id !== id));
+      // Photo rows cascade with their record (the files are the caller's job: `media.clear` first).
+      for (const k of [...galleries.keys()]) if (k.startsWith(`${c.key}\n${id}\n`)) galleries.delete(k);
       record(c, id, { date: date(), op: 'delete', actor: actorOf(ctx) });
     },
 

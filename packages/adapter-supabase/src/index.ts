@@ -1,7 +1,8 @@
 export { createSupabaseRecordAdapter, fromColumn } from './adapter.js';
 export type { AdapterOp, StoreErrorInfo, SupabaseRecordAdapterOptions } from './adapter.js';
 export { isIdentifier, MappingError, resolveMappings } from './mapping.js';
-export type { RelationMapping, ResolvedMapping, RightsProbe, RightsRow, RightsRule, ScopeValue, SupabaseCollectionMapping } from './mapping.js';
+export type { GalleryMapping, RelationMapping, ResolvedGallery, ResolvedMapping, RightsProbe, RightsRow, RightsRule, ScopeValue, SupabaseCollectionMapping } from './mapping.js';
+export { mediaObjectName } from './media.js';
 export { assertNotServiceRole, serviceRoleReason } from './guard.js';
 export { containsPattern, quoteValue } from './postgrest.js';
 export type {
@@ -10,5 +11,9 @@ export type {
   PostgrestFilterLike,
   PostgrestQueryLike,
   PostgrestResponseLike,
+  StorageBucketLike,
+  StorageClientLike,
+  StorageErrorLike,
+  StorageResponseLike,
   SupabaseLike,
 } from './client.js';

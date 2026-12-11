@@ -333,13 +333,73 @@ are for any other client.
 
 ---
 
-## 5. Media (planned)
+## 5. Photos: the `gallery` kind and the `MediaAdapter`
 
-Record collections will store uploads in the host's storage (for example a bucket) through a
-`MediaAdapter` (`createUpload(target, file, ctx)` returning a signed URL or a path for a direct
-upload with the caller's own client, `remove(path, ctx)`, `publicUrl(path)`). The interface is
-exported from `@mosto-cms/core`; no implementation ships yet. Until then an `image` field of a
-record collection holds a URL or a path like any other.
+A record collection can hold photos in a `gallery` field: an ordered list of
+`{ id, url, alt, position }` (position 0 is the cover). Photos live outside the record's own row
+(child rows plus files in a bucket), so they are changed one action at a time, each saved at
+once, never through `createEntry` / `updateEntry`:
+
+```json
+{ "path": "photos", "kind": "gallery", "label": "Photos",
+  "maxItems": 12, "maxBytes": 3000000, "accept": ["image/jpeg", "image/webp"],
+  "altRequired": false, "altMaxLength": 250 }
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `accept` | jpeg, png, webp, avif | Allowed types (gif also possible). The core checks the declared type AND the file's first bytes. |
+| `maxBytes` | 3,000,000 | Max size of one file. The file travels as base64 in the JSON request (+33%): on Vercel, whose functions refuse bodies over 4.5 MB, keep it at or under about 3.3 MB. |
+| `maxItems` | 30 | Max photos per record. |
+| `altRequired` | false | Every photo needs a description. |
+| `altMaxLength` | 250 | Max characters of a description. |
+
+A gallery cannot be `required` (a new record has no photos until it is created), cannot be
+searched, filtered or sorted, and may be a list column (the list shows the cover).
+
+```ts
+await cms.uploadRecordMedia({ collection: 'products', id, field: 'photos', contentType: 'image/webp', dataBase64, alt: 'Front' });
+await cms.reorderRecordMedia({ collection: 'products', id, field: 'photos', order: [c, a, b] });   // every id, first = cover
+await cms.updateRecordMedia({ collection: 'products', id, field: 'photos', mediaId: a, alt: null });
+await cms.removeRecordMedia({ collection: 'products', id, field: 'photos', mediaId: b });            // never by AI
+```
+
+Each successful photo action calls `revalidate` with `op` = the operation name, `ids: [record id]`,
+`field` and `mediaIds`, like record writes (map it to the same cache tags).
+
+### 5.1 Writing a `MediaAdapter`
+
+Expose it as `media` on your `RecordAdapter`:
+
+```ts
+interface MediaAdapter {
+  list(c, field, recordId, ctx): Promise<MediaItem[]>;                    // ordered by position, then id
+  covers(c, field, recordIds, ctx): Promise<Record<string, MediaItem>>;   // first photo per record, for lists
+  upload(c, field, recordId, file: { bytes, contentType, ext, size, alt }, ctx): Promise<MediaItem>;
+  reorder(c, field, recordId, ids, ctx): Promise<void>;
+  update(c, field, recordId, mediaId, { alt }, ctx): Promise<void>;
+  remove(c, field, recordId, mediaId, ctx): Promise<void>;
+  clear(c, field, recordId, ctx): Promise<{ removed: number }>;           // before deleteEntry removes the record
+}
+```
+
+Rules (checked by `runMediaAdapterContract` in `@mosto-cms/core/testing`):
+
+- Run with the caller's own identity; a refused write throws (`forbidden`, `not_found`,
+  `conflict`), never resolves.
+- **Upload: the file first, then its row at the end.** If the row is refused, delete the file
+  again (compensation); if even that fails, `partial_failure`. The stored name comes from a
+  random id and the checked type (`<uuid>.<ext>`), never from the uploader's file name.
+- **Remove: the file FIRST, then the row** (storage permissions usually check the parent
+  record; a file whose row is gone can no longer be found). A failure after the file is gone is
+  `partial_failure`, never a success.
+- **Reorder:** `ids` is every photo exactly once; a foreign or missing id is `conflict`; after
+  it, positions have no duplicates.
+- **Clear:** every file of the record (also files no row lists), before the record is deleted;
+  nothing removable while files exist is `forbidden`.
+
+`createMemoryRecordAdapter({ media: true })` is the reference implementation (it also keeps the
+uploaded bytes for demos: `adapter.object(path)`).
 
 ---
 
@@ -414,11 +474,54 @@ An RLS refusal that Postgres reports as an error (an `INSERT`, or an update whos
   `count: 'exact'` by default (fine for thousands of rows; set `count: 'estimated'` or `false`
   on large tables).
 
-### 6.4 Testing your setup
+### 6.4 Photos: the `gallery` mapping
+
+Map each `gallery` field to a child table and a Storage bucket; both are reached with the same
+signed-in user's client, so the table's RLS and the bucket's storage policies decide:
+
+```ts
+products: {
+  table: 'products',
+  // …
+  gallery: {
+    photos: {
+      table: 'product_photos',   // one row per photo
+      id: 'id',                  // default "id"
+      foreignKey: 'product_id',  // the parent record's id
+      file: 'storage_path',      // object path in the bucket
+      order: 'position',         // integer, 0 = the cover
+      alt: 'alt',                // optional: without it descriptions are `unsupported`
+      bucket: 'product-photos',
+      folder: (id) => `${id}/`,  // default `<record id>/`
+      url: (path) => `https://cdn.example.com/${path}`, // default: the bucket's public URL
+      maxItems: 30,              // optional hard cap, checked again by the adapter
+    },
+  },
+},
+```
+
+- Upload: the parent record must be visible to the caller (else `not_found`), then the object
+  `<folder><uuid>.<ext>` is stored, then the row is inserted at `max(order) + 1`. A refused row
+  deletes the object again.
+- Remove: the object first, then the row (a storage policy that checks the parent row keeps
+  working; a refused row after that is `partial_failure`). A row whose file is already missing
+  can still be removed.
+- Reorder: one UPDATE per photo that moves (PostgREST cannot set different values on several
+  rows in one request without a database function). **Not atomic**: if a step fails the adapter
+  puts back the positions it already changed; if that fails too, `partial_failure`. A unique
+  `(parent, position)` constraint is not supported (make it deferrable or drop it).
+- Clear (before `deleteEntry` removes a record): every object listed by a row plus every
+  object in the record's folder, then the rows. With a storage select policy stricter than the
+  row policy, objects you cannot list are only found through their rows.
+- The core checks type, size and count before any of this; on Vercel keep `maxBytes` at or
+  under about 3.3 MB (the request body limit is 4.5 MB and the file travels in base64).
+
+### 6.5 Testing your setup
 
 `@mosto-cms/adapter-supabase/testing` has an in-memory fake of a Supabase client (it parses
-the PostgREST query grammar and mimics RLS) and `fakeContractSetup()` for
-`runRecordAdapterContract`. The fake is not PostgREST: before going live, run the package's
+the PostgREST query grammar and mimics RLS, plus Storage buckets with storage policies) and
+`fakeContractSetup()` / `fakeMediaContractSetup()` for `runRecordAdapterContract` /
+`runMediaAdapterContract`. The fake is not PostgREST: before going live, run the package's
 `test/integration.test.ts` against a test project prepared with `test/integration.sql` (two
 test users, no service key).
 

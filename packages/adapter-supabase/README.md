@@ -10,7 +10,9 @@ exactly as in the rest of your app.
 > adapter). Verified against the core's adapter contract on an in-memory fake of PostgREST in
 > CI, and checked by hand on a real Supabase project with row-level security before
 > `0.1.0-alpha.5` (zero-row updates and deletes, revisions on `timestamptz`, quoting in `or()`
-> and `in.()`, keyset pages with nulls, the service-key guard). `test/integration.test.ts` runs
+> and `in.()`, keyset pages with nulls, the service-key guard). Photos (`gallery` mappings) were
+> checked the same way on a real project's child table and Storage bucket (upload, compensation,
+> reorder, descriptions, file-first deletes, a second user refused). `test/integration.test.ts` runs
 > the full contract against a test project of your own; it is not part of CI.
 
 ```ts
@@ -89,6 +91,7 @@ collections without a mapping.
 | `select` | every field | Field paths read by `query` (sort fields are always read); `get` reads every field. |
 | `count` | `"exact"` | How `withTotal` counts: `"exact"` (fine up to tens of thousands of rows), `"planned"` / `"estimated"` (Postgres estimates), `false` (never). |
 | `rights` | none | Per-row `{ update, remove }` for the UI (locked rows), asked once per page when the schema has `rowRights: true`: a rule `(row, ctx) => rights`, or `{ rpc?, args?, rule?, fields? }` (a database probe, a rule, or both). See "Row rights" below. Without any `rights` hook the adapter has no `permissions` method: every readable row looks editable and the database decides on save. |
+| `gallery` | none | Photos: `{ [galleryField]: GalleryMapping }`, see [Photos](#photos-gallery-fields). Every `gallery` field of the schema needs one. |
 
 Other options: `onError(error, info)` (server-side log of the raw database error; default
 `console.error`), `name`.
@@ -178,6 +181,72 @@ own `baseRevision`, so every entry gets the zero-row rule below and its own answ
 a refusal stay written. At most 50 entries per call, one request (plus one read-back when it
 changed nothing) per entry.
 
+## Photos (`gallery` fields)
+
+A `gallery` field's photos live in a **child table** (one row per photo) and a **Storage
+bucket** (the files). Both are reached with the same signed-in user's client: the table's RLS
+and the bucket's storage policies decide, never a service key.
+
+```ts
+products: {
+  table: 'products',
+  // …
+  gallery: {
+    photos: {
+      table: 'product_photos',  // child table
+      id: 'id',                 // its primary key (default "id")
+      foreignKey: 'product_id', // the parent record's id
+      file: 'storage_path',     // object path in the bucket
+      order: 'position',        // integer: 0 = the cover
+      alt: 'alt',               // optional: the description column
+      bucket: 'product-photos',
+      folder: (id) => `${id}/`, // optional, default `<record id>/`
+      url: (path) => `…`,       // optional, default: the bucket's public URL (getPublicUrl)
+      maxItems: 30,             // optional hard cap (the schema's maxItems is checked first by the core)
+      clearFolder: true,        // optional: clear() also deletes unlisted files in the folder
+    },
+  },
+},
+```
+
+| Option | Default | What it does |
+|---|---|---|
+| `table`, `foreignKey`, `file`, `order`, `bucket` | (required) | Child table, the column pointing at the record, the object path, the order, the bucket. |
+| `id` | `"id"` | The child table's primary key: the photo id in the protocol. |
+| `alt` | none | Description column. Without it, `updateRecordMedia` (and an upload with a description) is `unsupported`. |
+| `folder(recordId, ctx)` | `` `${recordId}/` `` | Folder of a record's files (a record id with `/`, `\` or `..` is refused by the default). Object names are `<folder><random uuid>.<ext>`, the extension from the checked content type, never the uploader's file name. |
+| `url(path)` | `getPublicUrl` | Address of a file. Private buckets need your own signed-URL function here. |
+| `maxItems` | none | A second, adapter-side limit of photos per record. |
+| `clearFolder` | `true` | Before a record is deleted, also delete files in its folder that no row lists. |
+
+**The order of steps is the contract:**
+
+- **Upload**: the parent record must be visible to the caller (else `not_found`, before any
+  storage call); the file is stored first, then its row is inserted at `max(order) + 1`. If the
+  row is refused (RLS, a constraint), the file is **deleted again**; if that cleanup fails too,
+  the answer is `partial_failure`, never success.
+- **Remove: the file FIRST, then the row.** Storage policies usually check the parent record
+  (`<record id>/…`), and a file whose row is gone can no longer be found. If the row delete then
+  fails, the answer is `partial_failure` (the file is gone, the photo is still listed): never
+  success. A refusal by the storage policy (nothing deleted while the file is visible) is
+  `forbidden`, with nothing changed. A row whose file is already missing can still be removed.
+- **Reorder**: every photo id exactly once (a foreign or missing id is `conflict`). One `UPDATE`
+  per photo that moves: PostgREST cannot set different values on several rows in one request
+  without a database function, so **it is not atomic**. If a step fails, the positions already
+  changed are put back; if that fails too, `partial_failure`. After it, positions are 0…n-1 (no
+  gaps, no duplicates). A unique `(record, position)` constraint is not supported unless it is
+  deferrable.
+- **Clear** (the core calls it before `deleteEntry` deletes a record): files listed by rows plus
+  files in the folder, then the rows. Nothing removable while files exist → `forbidden`; files
+  deleted but the record then refused → `partial_failure` from the core.
+- Zero rows is never success here either: an alt update that changes no row is `forbidden` when
+  the photo is visible, `not_found` when not. Malformed ids (`22P02`) are `not_found`.
+
+**Request size (Vercel).** The file travels as base64 inside the JSON request (+33%). Vercel
+functions refuse request bodies over **4.5 MB**, so keep the gallery's `maxBytes` at or under
+about 3.3 MB (the default is 3,000,000 bytes). The admin compresses photos in the browser
+before sending (2000 px, WebP/JPEG at 0.82, aiming at 2.5 MB at most).
+
 ## What it guarantees
 
 - **Zero rows is never "saved".** With RLS, an `UPDATE` or `DELETE` on a row the person may not
@@ -216,20 +285,24 @@ changed nothing) per entry.
 
 ```ts
 import { describe, it } from 'vitest';
-import { runRecordAdapterContract } from '@mosto-cms/core/testing';
-import { fakeContractSetup, createFakeSupabase } from '@mosto-cms/adapter-supabase/testing';
+import { runMediaAdapterContract, runRecordAdapterContract } from '@mosto-cms/core/testing';
+import { fakeContractSetup, fakeMediaContractSetup } from '@mosto-cms/adapter-supabase/testing';
 
 runRecordAdapterContract(fakeContractSetup(), { describe, it });
+runMediaAdapterContract(fakeMediaContractSetup(), { describe, it }); // photos (gallery mapping)
 ```
 
 `@mosto-cms/adapter-supabase/testing` exports `createFakeSupabase`, an in-memory fake of a
 Supabase client that parses the PostgREST query grammar and mimics RLS (silent zero-row
-updates, `42501` on inserts) for your own tests, and the contract setup above. The fake is not
+updates, `42501` on inserts) and Storage buckets with storage policies (a refused upload is an
+error, a refused remove silently deletes nothing), for your own tests, and the contract setups
+above. The fake is not
 PostgREST: run `test/integration.test.ts` of this repository against a test project (see the
 file header and `test/integration.sql`) before trusting a new setup.
 
 ## Not in this version
 
-Media (Supabase Storage), record history (an audit table), embedded resources and JSON
+Private buckets with signed URLs (pass your own `url`), signed direct uploads from the browser
+(files go through the protocol request), record history (an audit table), embedded resources and JSON
 columns, per-field database transforms. `@supabase/supabase-js` is an optional peer: the
 adapter only needs an object with its builder methods. Node.js 20+ and edge runtimes. MIT.
