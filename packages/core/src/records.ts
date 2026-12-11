@@ -207,7 +207,9 @@ export type ValueIssue = {
     | 'max_items'
     | 'single_line'
     | 'control_chars'
-    | 'scheme';
+    | 'scheme'
+    /** From the store, not the schema: the value is already used by another entry (a unique constraint). */
+    | 'unique';
   message: string;
 };
 

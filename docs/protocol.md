@@ -554,7 +554,7 @@ collection, and record operations on a file collection, are `unsupported`.
   `required`, `type`, `min`, `max`, `step`, `integer`, `option`, `format`, `max_length`,
   `max_items`, `single_line`, `control_chars`, `scheme`. On `createEntry` every `required`
   writable field must be given. Store constraints are a second check (an adapter MAY answer
-  `validation_failed` too).
+  `validation_failed` too, e.g. `unique` when a unique constraint names a field).
 - **Reads are fenced too.** Only declared fields leave the server, whatever the store returns.
 - **Queries** accept only the filters (field + op) and sort fields declared in `list`, with
   values that fit the field (`bad_request` otherwise). Without `sort`, the default order

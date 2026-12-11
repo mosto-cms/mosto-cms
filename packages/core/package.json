@@ -1,6 +1,6 @@
 {
   "name": "@mosto-cms/core",
-  "version": "0.1.0-alpha.4",
+  "version": "0.1.0-alpha.5",
   "description": "Mosto CMS core: schema format and validation, field addressing, the field fence, the mosto-cms/1 and /2 protocol operations and the record adapter contract. No dependencies.",
   "license": "MIT",
   "type": "module",

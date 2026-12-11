@@ -1,5 +1,12 @@
 # @mosto-cms/overlay
 
+## 0.1.0-alpha.5
+
+### Patch Changes
+
+- Released in lockstep with record collections (`@mosto-cms/core`, `@mosto-cms/next`,
+  `@mosto-cms/admin` and the new `@mosto-cms/adapter-supabase`): no change in this package.
+
 ## 0.1.0-alpha.4
 
 ### Patch Changes
