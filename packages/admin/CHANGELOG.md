@@ -1,6 +1,6 @@
 # @mosto-cms/admin
 
-## Unreleased
+## 0.1.0-alpha.5
 
 ### Patch Changes
 
@@ -19,6 +19,9 @@
   `collection`. `embedded` fills its parent (no fixed positioning, no page-wide z-index, page
   scroll and URL hash untouched) so a host app can mount the admin in its own page.
 - English and Italian for everything above. See docs/admin-records.md.
+
+- The `unique` issue code has its own text ("Already used by another entry" / "Già usato da
+  un’altra voce") under the field.
 
 ## 0.1.0-alpha.4
 

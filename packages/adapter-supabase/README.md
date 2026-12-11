@@ -7,8 +7,11 @@ your row-level security (RLS) policies decide what each person may read and chan
 exactly as in the rest of your app.
 
 > Status: alpha. Read [`docs/records.md`](../../docs/records.md) first (section 6 covers this
-> adapter). Verified against the core's adapter contract on an in-memory fake of PostgREST; a
-> run against a real project is part of the next release.
+> adapter). Verified against the core's adapter contract on an in-memory fake of PostgREST in
+> CI, and checked by hand on a real Supabase project with row-level security before
+> `0.1.0-alpha.5` (zero-row updates and deletes, revisions on `timestamptz`, quoting in `or()`
+> and `in.()`, keyset pages with nulls, the service-key guard). `test/integration.test.ts` runs
+> the full contract against a test project of your own; it is not part of CI.
 
 ```ts
 // lib/cms-records.ts, in YOUR app (table and column names live here, never in the schema)
@@ -125,7 +128,13 @@ create trigger products_touch before update on public.products
 - **No database text leaks.** Postgres and PostgREST errors become the core's codes
   (`forbidden`, `conflict`, `not_found`, `validation_failed` with the field when a unique,
   foreign-key or not-null error names a mapped column, `bad_request`, `unauthorized`,
-  `internal`) with generic messages; the raw error goes to `onError`.
+  `internal`) with generic messages; the raw error goes to `onError`. A unique constraint
+  becomes an issue with code `unique` on the first mapped column of the key, so a composite
+  key led by a scope column (`account_id, slug`) still points at the field (`slug`).
+  Supabase hides the key columns of unique and foreign-key errors, so they are read from the
+  constraint name (Postgres' default `<table>_<columns>_key` / `_fkey`); with a custom
+  constraint name that names no mapped column, the answer is a plain `conflict` (unique) or
+  `bad_request` (foreign key).
 
 ## Testing
 

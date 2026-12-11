@@ -1,6 +1,7 @@
 # Record collections
 
-**Status:** draft, protocol `mosto-cms/2`, implemented by `@mosto-cms/core` and `@mosto-cms/next`.
+**Status:** draft, protocol `mosto-cms/2`, implemented by `@mosto-cms/core` and `@mosto-cms/next`
+(since `0.1.0-alpha.5`, with `@mosto-cms/adapter-supabase`).
 Breaking changes before `1.0` are possible and will be listed in the changelog.
 
 A **file collection** keeps its entries in a JSON file of the site repository: every publish is

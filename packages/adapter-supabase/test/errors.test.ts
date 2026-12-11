@@ -5,9 +5,13 @@ import { ctxOf, products, shopAdapter, shopDb, suppliers, uuid } from './helpers
 const SECRET_TEXT = 'relation "products" column "sku" internal detail 1234';
 
 describe('store errors become typed codes; the database text stays server-side', () => {
-  const cases: Array<[string, { code: string; details?: string; message?: string }, 'create' | 'update' | 'remove' | 'query', string, object?]> = [
-    ['unique on a mapped column', { code: '23505', details: 'Key (sku)=(A-1) already exists.' }, 'create', 'validation_failed', { issues: [{ path: 'sku', code: 'format', message: 'is already used by another entry' }] }],
-    ['unique on an unmapped column', { code: '23505', details: 'Key (store_id, name)=(s1, x) already exists.' }, 'create', 'conflict', { reason: 'unique' }],
+  const cases: Array<[string, { code: string; details?: string | null; message?: string }, 'create' | 'update' | 'remove' | 'query', string, object?]> = [
+    ['unique on a mapped column', { code: '23505', details: 'Key (sku)=(A-1) already exists.' }, 'create', 'validation_failed', { issues: [{ path: 'sku', code: 'unique', message: 'is already used by another entry' }] }],
+    ['unique on a composite key led by the scope column', { code: '23505', details: 'Key (store_id, sku)=(s1, A-1) already exists.' }, 'update', 'validation_failed', { issues: [{ path: 'sku', code: 'unique', message: 'is already used by another entry' }] }],
+    ['unique on unmapped columns', { code: '23505', details: 'Key (store_id, legacy_code)=(s1, x) already exists.' }, 'create', 'conflict', { reason: 'unique' }],
+    ['unique, Supabase style (details hidden): field from the constraint name', { code: '23505', details: null, message: 'duplicate key value violates unique constraint "products_store_id_sku_key"' }, 'update', 'validation_failed', { issues: [{ path: 'sku', code: 'unique', message: 'is already used by another entry' }] }],
+    ['unique, Supabase style, unknown constraint name', { code: '23505', details: null, message: 'duplicate key value violates unique constraint "uq_legacy"' }, 'create', 'conflict', { reason: 'unique' }],
+    ['foreign key, Supabase style (details hidden): field from the constraint name', { code: '23503', details: 'Key is not present in table "suppliers".', message: 'insert or update on table "products" violates foreign key constraint "products_supplier_id_fkey"' }, 'update', 'validation_failed', { issues: [{ path: 'supplier', code: 'option', message: 'points to an entry that does not exist' }] }],
     ['foreign key on a relation', { code: '23503', details: 'Key (supplier_id)=(x) is not present in table "suppliers".' }, 'update', 'validation_failed', { issues: [{ path: 'supplier', code: 'option', message: 'points to an entry that does not exist' }] }],
     ['foreign key on delete', { code: '23503', details: 'Key (id)=(x) is still referenced from table "orders".' }, 'remove', 'conflict', { reason: 'referenced' }],
     ['not null', { code: '23502', message: 'null value in column "name" of relation "products" violates not-null constraint' }, 'create', 'validation_failed', { issues: [{ path: 'name', code: 'required', message: 'is required' }] }],

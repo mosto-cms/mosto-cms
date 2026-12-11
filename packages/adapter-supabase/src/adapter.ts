@@ -93,6 +93,31 @@ function hash(text: string): string {
   return `h${(h >>> 0).toString(36)}`;
 }
 
+/**
+ * Columns named by a constraint error (unique, foreign key), in key order:
+ * from `details` when Postgres lists them, else from the constraint name in
+ * the message (`<table>_<col>_<col>_key`, `_fkey`…), matched against the
+ * mapping's columns, longest first. Empty when nothing can be told.
+ */
+export function constraintColumns(e: PostgrestErrorLike | null, m: Pick<ResolvedMapping, 'table' | 'columnOf'>): string[] {
+  const listed = /Key \(([^)]+)\)=/.exec(e?.details ?? '')?.[1];
+  if (listed) return listed.split(',').map((c) => c.trim()).filter(Boolean);
+  const name = /constraint "([^"]+)"/.exec(e?.message ?? '')?.[1];
+  if (!name) return [];
+  let rest = name.startsWith(`${m.table}_`) ? name.slice(m.table.length + 1) : name;
+  rest = rest.replace(/_(key|fkey|pkey|idx|index|unique|uniq|uq|ukey)$/, '');
+  const hits: Array<[number, string]> = [];
+  // Mapped column names are plain identifiers (checked), so they are safe in a pattern.
+  for (const col of [...new Set(m.columnOf.values())].sort((a, b) => b.length - a.length)) {
+    const hit = new RegExp(`(^|_)${col}(?=_|$)`).exec(rest);
+    if (!hit) continue;
+    const at = hit.index + (hit[1] ?? '').length;
+    hits.push([at, col]);
+    rest = rest.slice(0, at) + '#'.repeat(col.length) + rest.slice(at + col.length);
+  }
+  return hits.sort((a, b) => a[0] - b[0]).map(([, col]) => col);
+}
+
 /* ------------------------------- values ------------------------------- */
 
 /** A database value as the protocol wants it for this field. */
@@ -220,22 +245,28 @@ export function createSupabaseRecordAdapter(options: SupabaseRecordAdapterOption
       for (const [path, c] of m.columnOf) if (c === col) return path;
       return undefined;
     };
-    const keyColumn = () => /Key \(([^)]+)\)=/.exec(e?.details ?? '')?.[1]?.split(',')[0]?.trim();
+    // The field a constraint error is about: the first MAPPED column of the key (a composite key
+    // often starts with a scope column, `account_id, slug`). Postgres names the columns in
+    // `details` (`Key (a, b)=(…)`), but Supabase hides them (`details` null, or "Key is not
+    // present in table …"); then they are read from the constraint name in the message, which
+    // Postgres builds as `<table>_<columns>_key` / `_fkey` by default. Best effort: no match →
+    // no field.
+    const keyField = () => constraintColumns(e, m).map(fieldOfColumn).find((p) => p !== undefined);
     let out: CmsError;
     if (code === '42501') {
       out = new CmsError('forbidden', op === 'create' ? `you may not create this entry in "${m.key}"` : `you may not do this on "${m.key}"`);
     } else if (/^PGRST30[0-9]$/.test(code) || status === 401) {
       out = new CmsError('unauthorized', 'your session is not valid any more: sign in again');
     } else if (code === '23505') {
-      const path = fieldOfColumn(keyColumn());
+      const path = keyField();
       out = path
         ? new CmsError('validation_failed', `"${path}" is already used by another entry`, {
             collection: m.key,
-            issues: [{ path, code: 'format', message: 'is already used by another entry' }],
+            issues: [{ path, code: 'unique', message: 'is already used by another entry' }],
           })
         : new CmsError('conflict', `an entry with the same unique values already exists in "${m.key}"`, { reason: 'unique' });
     } else if (code === '23503') {
-      const path = op === 'remove' ? undefined : fieldOfColumn(keyColumn());
+      const path = op === 'remove' ? undefined : keyField();
       out =
         op === 'remove'
           ? new CmsError('conflict', 'other entries still point to this entry', { reason: 'referenced' })

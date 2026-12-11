@@ -1,6 +1,6 @@
 # Record collections in the admin
 
-**Status:** draft. Shipped in `@mosto-cms/admin` and `@mosto-cms/next` (unreleased). Uses
+**Status:** draft. Shipped in `@mosto-cms/admin` and `@mosto-cms/next` since `0.1.0-alpha.5`. Uses
 protocol `mosto-cms/2`; see [`records.md`](records.md) for the schema and the adapter, and
 section 7 of [`protocol.md`](protocol.md) for the operations.
 

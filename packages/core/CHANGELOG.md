@@ -1,6 +1,6 @@
 # @mosto-cms/core
 
-## Unreleased
+## 0.1.0-alpha.5
 
 ### Patch Changes
 
@@ -12,6 +12,9 @@
   `createMemoryRecordAdapter` and the contract suite in `@mosto-cms/core/testing`. Clients ask
   for `mosto-cms/2` with `X-Mosto-Protocol`; every other client gets `mosto-cms/1` unchanged.
   `CollectionDef` is now `FileCollectionDef | RecordCollectionDef`. See docs/records.md.
+
+- A new issue code `unique` for `validation_failed`: a record adapter answers it when a store's
+  unique constraint names a field (the value is already used by another entry).
 
 ## 0.1.0-alpha.4
 

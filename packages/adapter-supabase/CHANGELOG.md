@@ -1,6 +1,6 @@
 # @mosto-cms/adapter-supabase
 
-## Unreleased
+## 0.1.0-alpha.5
 
 ### Patch Changes
 
@@ -12,4 +12,15 @@
   `not_found`, `conflict` or `forbidden`; keyset cursor pages; database errors mapped to the
   core's codes with no database text. `@mosto-cms/adapter-supabase/testing`: an in-memory fake
   of a Supabase client and the contract setup. Passes the core's record adapter contract on
-  the fake; not yet run against a real project.
+  the fake.
+
+- A unique-constraint error names the first mapped column of the key, with the issue code
+  `unique`: a composite key led by a scope column (`account_id, slug`) now points at the field
+  instead of a generic `conflict`. Supabase hides the key columns of unique and foreign-key
+  errors (`details` null or without the columns): the field is then read from the constraint
+  name (`<table>_<columns>_key`, `_fkey`).
+- Checked by hand on a real Supabase project with row-level security before this release:
+  zero-row updates and deletes (`forbidden`, `not_found`, `conflict`), `timestamptz` revisions
+  sent back verbatim, backslash-escaped quotes in `or()` and `in.()`, the search `or()` ANDed
+  with the keyset `or()`, keyset pages with null sort values, `RETURNING` under row-level
+  security, `22P02` on a malformed id, and the service-key guard (no query runs).

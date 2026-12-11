@@ -1,6 +1,6 @@
 {
   "name": "@mosto-cms/adapter-supabase",
-  "version": "0.1.0-alpha.4",
+  "version": "0.1.0-alpha.5",
   "description": "Mosto CMS record adapter for Supabase: record collections on your own tables, through the signed-in user's own client so row-level security decides.",
   "license": "MIT",
   "type": "module",
