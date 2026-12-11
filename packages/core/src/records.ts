@@ -134,7 +134,7 @@ export type RecordHistoryEntry = {
 
 /**
  * Storage of a record collection. Implementations: `createMemoryRecordAdapter`
- * (tests), `@mosto-cms/adapter-supabase` (planned). Run
+ * (tests), `@mosto-cms/adapter-supabase` (Supabase, row-level security). Run
  * `runRecordAdapterContract` from `@mosto-cms/core/testing` against yours.
  */
 export interface RecordAdapter {
